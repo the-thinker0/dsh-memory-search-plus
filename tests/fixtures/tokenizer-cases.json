@@ -1,0 +1,131 @@
+[
+  {
+    "input": "查找聊天记录",
+    "expectTokens": [
+      "查",
+      "查找",
+      "找",
+      "找聊",
+      "聊",
+      "聊天",
+      "天",
+      "天记",
+      "记",
+      "记录",
+      "录"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "Chat History 搜索",
+    "expectTokens": [
+      "搜",
+      "搜索",
+      "索",
+      "chat",
+      "history"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "Hello, World!",
+    "expectTokens": [
+      "hello",
+      "world"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "FTS 索引 engine v2",
+    "expectTokens": [
+      "索",
+      "索引",
+      "引",
+      "fts",
+      "engine",
+      "v",
+      "2"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "中文English混合123",
+    "expectTokens": [
+      "中",
+      "中文",
+      "文",
+      "混",
+      "混合",
+      "合",
+      "中文english混合",
+      "123"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "",
+    "expectTokens": [],
+    "expectEmpty": true
+  },
+  {
+    "input": "   ",
+    "expectTokens": [],
+    "expectEmpty": true
+  },
+  {
+    "input": "a*b/(c^d):\"e\"",
+    "expectTokens": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "聊天记录",
+    "expectTokens": [
+      "聊",
+      "聊天",
+      "天",
+      "天记",
+      "记",
+      "记录",
+      "录"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "x",
+    "expectTokens": [
+      "x"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "The quick brown fox jumps over the lazy dog",
+    "expectTokens": [
+      "the",
+      "quick",
+      "brown",
+      "fox",
+      "jumps",
+      "over",
+      "lazy",
+      "dog"
+    ],
+    "expectEmpty": false
+  },
+  {
+    "input": "Hello 世界 hello WORLD",
+    "expectTokens": [
+      "世",
+      "世界",
+      "界",
+      "hello",
+      "world"
+    ],
+    "expectEmpty": false
+  }
+]

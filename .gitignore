@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Test / coverage
+coverage/
+
+# Local tooling
+.playwright-cli/
+
+# Packaged artifacts
+*.tgz
+
+# OS noise
+.DS_Store
+
+# Editor
+.idea/
+.vscode/
+*.swp
+
+# Team orchestration state (never published)
+.agent-teams/

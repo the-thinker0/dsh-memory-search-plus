@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "types": []
+  },
+  "include": [
+    "src/client.tsx",
+    "src/client.ts",
+    "src/client/**/*.ts",
+    "src/client/**/*.tsx",
+    "src/invariant.ts",
+    "src/styles.ts",
+    "src/types.ts"
+  ]
+}

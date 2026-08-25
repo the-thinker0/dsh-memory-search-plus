@@ -1,0 +1,538 @@
+[
+  {
+    "name": "user-text",
+    "event": {
+      "type": "user/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "id": "x-u1",
+        "role": "user",
+        "source": {
+          "kind": "user"
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "  查找聊天记录  "
+          }
+        ]
+      }
+    },
+    "expectedText": "查找聊天记录",
+    "expectedAnchorKey": "13:input-messagex-u1"
+  },
+  {
+    "name": "user-empty",
+    "event": {
+      "type": "user/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "id": "x-u2",
+        "role": "user",
+        "source": {
+          "kind": "user"
+        },
+        "content": []
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": "13:input-messagex-u2"
+  },
+  {
+    "name": "user-whitespace",
+    "event": {
+      "type": "user/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "id": "x-u3",
+        "role": "user",
+        "source": {
+          "kind": "user"
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "   \n  "
+          }
+        ]
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": "13:input-messagex-u3"
+  },
+  {
+    "name": "assistant-text",
+    "event": {
+      "type": "assistant/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "id": "x-a1",
+        "message": {
+          "role": "assistant",
+          "source": {
+            "kind": "model",
+            "provider": "p",
+            "model": "m"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Hello 世界"
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "Hello 世界",
+    "expectedAnchorKey": "14:assistant-step2:3"
+  },
+  {
+    "name": "assistant-reasoning-skipped",
+    "event": {
+      "type": "assistant/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "id": "x-a2",
+        "message": {
+          "role": "assistant",
+          "source": {
+            "kind": "model",
+            "provider": "p",
+            "model": "m"
+          },
+          "content": [
+            {
+              "type": "reasoning",
+              "text": "内部思考"
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": "14:assistant-step2:3"
+  },
+  {
+    "name": "assistant-mixed-blocks",
+    "event": {
+      "type": "assistant/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "id": "x-a3",
+        "message": {
+          "role": "assistant",
+          "source": {
+            "kind": "model",
+            "provider": "p",
+            "model": "m"
+          },
+          "content": [
+            {
+              "type": "reasoning",
+              "text": "思考"
+            },
+            {
+              "type": "text",
+              "text": "结果如下"
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "结果如下",
+    "expectedAnchorKey": "14:assistant-step2:3"
+  },
+  {
+    "name": "assistant-tool-call-block",
+    "event": {
+      "type": "assistant/message",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "id": "x-a4",
+        "message": {
+          "role": "assistant",
+          "source": {
+            "kind": "model",
+            "provider": "p",
+            "model": "m"
+          },
+          "content": [
+            {
+              "type": "tool-call",
+              "id": "tc-1",
+              "name": "ls",
+              "arguments": "{\"path\":\".\"}"
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "ls\n{\"path\":\".\"}",
+    "expectedAnchorKey": "14:assistant-step2:3"
+  },
+  {
+    "name": "tool-call",
+    "event": {
+      "type": "tool/call",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "callId": "x-call-1",
+        "name": "search",
+        "arguments": "{\"q\":\"聊天\"}"
+      }
+    },
+    "expectedText": "search\n{\"q\":\"聊天\"}",
+    "expectedAnchorKey": "9:tool-callx-call-1"
+  },
+  {
+    "name": "tool-result-ok",
+    "event": {
+      "type": "tool/result",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "message": {
+          "id": "x-r1",
+          "role": "user",
+          "source": {
+            "kind": "tool",
+            "callId": "x-call-2"
+          },
+          "content": [
+            {
+              "type": "tool-result",
+              "toolCallId": "x-call-2",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok 完成"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "ok 完成",
+    "expectedAnchorKey": "9:tool-callx-call-2"
+  },
+  {
+    "name": "tool-result-error",
+    "event": {
+      "type": "tool/result",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "message": {
+          "id": "x-r2",
+          "role": "user",
+          "source": {
+            "kind": "tool",
+            "callId": "x-call-3"
+          },
+          "content": [
+            {
+              "type": "tool-result",
+              "toolCallId": "x-call-3",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "失败"
+                }
+              ]
+            }
+          ]
+        },
+        "error": {
+          "name": "Err",
+          "code": "E1"
+        }
+      }
+    },
+    "expectedText": "失败\nErr\nE1",
+    "expectedAnchorKey": "9:tool-callx-call-3"
+  },
+  {
+    "name": "tool-result-nested",
+    "event": {
+      "type": "tool/result",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "message": {
+          "id": "x-r3",
+          "role": "user",
+          "source": {
+            "kind": "tool",
+            "callId": "x-call-4"
+          },
+          "content": [
+            {
+              "type": "tool-result",
+              "toolCallId": "x-call-4",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "A"
+                },
+                {
+                  "type": "tool-result",
+                  "toolCallId": "x-call-4",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "B"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "A\nB",
+    "expectedAnchorKey": "9:tool-callx-call-4"
+  },
+  {
+    "name": "todo-write",
+    "event": {
+      "type": "todo/write",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "todos": [
+          {
+            "content": "做 A",
+            "status": "completed"
+          },
+          {
+            "content": "做 B",
+            "status": "pending"
+          },
+          {
+            "content": "  ",
+            "status": "in_progress"
+          }
+        ]
+      }
+    },
+    "expectedText": "completed\n做 A\npending\n做 B\nin_progress",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "turn-end-completed",
+    "event": {
+      "type": "turn/end",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "turn-end-error",
+    "event": {
+      "type": "turn/end",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "error",
+          "error": {
+            "message": "boom"
+          }
+        }
+      }
+    },
+    "expectedText": "error\nboom",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "turn-end-aborted",
+    "event": {
+      "type": "turn/end",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "aborted"
+        }
+      }
+    },
+    "expectedText": "aborted",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "turn-end-max-tokens",
+    "event": {
+      "type": "turn/end",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "max-tokens"
+        }
+      }
+    },
+    "expectedText": "max-tokens",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "turn-end-interrupted",
+    "event": {
+      "type": "turn/end",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "interrupted"
+        }
+      }
+    },
+    "expectedText": "interrupted",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "step-start",
+    "event": {
+      "type": "step/start",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "step": 1
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "turn-start",
+    "event": {
+      "type": "turn/start",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "assistant-chunk",
+    "event": {
+      "type": "assistant/chunk",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "chunk": {
+          "type": "block-start",
+          "index": 0,
+          "blockType": "text"
+        }
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "session-title",
+    "event": {
+      "type": "session/title",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "title": "标题"
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "request-header",
+    "event": {
+      "type": "request/header",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "lang": "zh"
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "unknown-type",
+    "event": {
+      "type": "some/future-event",
+      "seq": 0,
+      "time": 1,
+      "data": {
+        "a": 1
+      }
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  },
+  {
+    "name": "compaction-event",
+    "event": {
+      "type": "compaction",
+      "seq": 0,
+      "time": 1,
+      "data": {}
+    },
+    "expectedText": "",
+    "expectedAnchorKey": null
+  }
+]
