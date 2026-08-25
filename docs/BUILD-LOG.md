@@ -99,3 +99,12 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 - 运行时冒烟（bare Context + DSH_HOME=/tmp，进程末 process.exit(0) 规避后台对账事件循环）：服务注册 ✓、typertRemote 绑定 'memorySearch' ✓、remoteMethods=search,status,reindex ✓、三方法可调用 ✓、status()={ok:true,ready:false…} ✓、search()={ok:false,E_NOT_READY} ✓、reindex()={ok:true,started:true} ✓。
 - 安装冒烟 round-trip：add → 7 包并列出 dsh-memory-search-plus → remove → 6 包还原，无报错。
 - 本状态为当前最新绿色产物（lib/ 已随 §9 提交）。
+
+## 10. 上线前最终构建（2026-08-25 · captain 最终构建指令）
+
+- `pnpm run check` 全绿：tsc host/client 0 错；tsdown 重建 lib/index.js 42.09 kB（gzip 12.99）、lib/client.js 58.18 kB（gzip 15.53）+ map；pack --dry-run 内容正确（cordis.patch.yml / lib×3 / LICENSE / package.json / README×2）。
+- 最终修改产物核验（captain 指令项）：
+  - `grep -c "ORDER BY surface" lib/index.js` → **0**（全 bundle 无任何 ORDER BY——SQL 排序移除，排序移至 JS）✓
+  - roleOf 回退：`return "other"` 存在（role 枚举含 other 分支）✓
+  - 性能 JS 排序：`.sort((` 出现 3 次（结果排序路径）✓
+- 状态：构建链 PASS，产物就绪，t14 终验可开始。
