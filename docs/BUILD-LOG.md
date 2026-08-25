@@ -115,3 +115,10 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 - 性能直测（QA/captain 实测 `node scripts/bench.mjs --impl lib/index.js`）：建库 **3.70 s / 10 万事件**；查询 **p95 3.7 ms**；1M 外推 **≈37 s 建库 / 36.5 ms 查询**——全部达标（目标 <60 s / <300 ms）。此前 §2 识别的中文宽词风险已解决（ORDER BY 移除 + JS 排序 + 查询侧裁剪后实测 p95 降至 3.7 ms）。
 - `pnpm run check` 全绿：tsc host/client 0 错；lib/index.js **43.00 kB**（gzip 13.32）、lib/client.js 58.18 kB（gzip 15.53）+ map；pack --dry-run 通过。
 - 状态：本提交为上线终版产物（§10 的 ORDER BY/role/sort 核验项继续成立）；`--impl lib/index.js` 复测背书由 qa 即刻执行以完成 t14 终验。
+
+## 12. 冻结构建（2026-08-25 · ADR-10 终稿 · captain 指令，此后不再改码）
+
+- 代码新增（tokenizer.ts `queryTokens` 空集回退，ADR-10 终稿）：查询分词为空集时回退到单字符/保底 token——已验证 `3天→"3"` 非空、`天→"天"`、`聊天记录→聊天|天记|记录`、`Agentic RL→agentic|rl`；仓库验证 tsc ✅ + vitest **165/12/0** ✅。
+- 冻结构建：`pnpm run check` 全绿（tsc host/client 0 错）；lib/index.js **43.09 kB**（gzip 13.34）、lib/client.js 58.18 kB（gzip 15.53）+ map；pack --dry-run 正确。
+- **冻结线**：本轮为最终产物；后续仅更新文档/发布材料，不再改动代码与 lib 重建。
+- 下一步：qa 背书（`node scripts/bench.mjs --impl lib/index.js` 复测 + 结论写入 REVIEW.md）→ captain 正式安装。
