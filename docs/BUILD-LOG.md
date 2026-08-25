@@ -52,3 +52,10 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 
 - `scripts/bench.mjs --impl lib/index.js`（QA 契约，动态 import 加载 ESM 产物）——留给 t9/t14 终验执行。
 - 宿主插件实机 `dsh web` 重启加载验证——发布/终验阶段由 captain 执行（本冒烟未重启 web，避免影响进行中的会话环境）。
+
+## 6. 追加：@Remote Service 依赖变更（2026-08-25，第二次验证）
+
+- `package.json` dependencies 新增 `@deepseek-ai/dsh-typert-protocol@^0.1.1-rc.2`（以宿主实际安装版本 0.1.1-rc.2 为准，`^0.1.x` 同段）；`pnpm install` 解析到 0.1.1-rc.2，pnpm-lock.yaml 已更新（提交 196fc1e）。
+- `pnpm run check` 重跑全绿（tsc host/client 0 错；lib/index.js 28.31 kB / lib/client.js 57.78 kB + map；pack dry-run 通过）。
+- 安装冒烟重跑：`dsh plugin --profile web add file:...` 无报错，profile 内 `@deepseek-ai/dsh-typert-protocol@0.1.1-rc.2` 安装成功；从 profile 目录 `import('@deepseek-ai/dsh-typert-protocol')` 解析成功，导出含 `Remote / RemoteScope / TypertRemoteService / bindTypertRemote` 等（@Remote Service 面）；随后 remove 还原 profile（6 包 / 8 bundle，无残留）。
+- 当前产物中 `lib/index.js`/`lib/client.js` 尚无 dsh-typert-protocol 引用（src 侧 @Remote 修正尚未落地该 import）；待 src 侧修正落地后需再跑一次构建验证（预期 host 产物新增一条外置 import，tsdown 默认不打包 dependencies —— 与 landmarks zod 同模式，运行时由插件安装目录解析）。
