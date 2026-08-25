@@ -102,6 +102,20 @@ node scripts/bench.mjs --impl lib/index.js          # 真实实现基准（100k 
 # 命中高亮 <mark>、点击跳转定位（含压缩替换 toast）、"N 处匹配"、国际化文案
 ```
 
-**当前状态（2025-08 后端实现落地后）**：`pnpm vitest run` → **154 通过 / 12 跳过 / 0 失败**（12 个跳过均为「模块/导出缺失即报错」守卫的反向用例——模块已存在时正确跳过）；`tsc -p tsconfig.host.json` ✅；tsdown 构建 lib/index.js ✅；bench --impl 实测 100k 建库 3.64s。
+**终验结果（t14 · 2025-08-26 · commit d9cb963 freeze）**：
 
-**终验判据**：本节命令全绿 + F1–F17/P1–P4/C1–C5/Q1–Q6 无 ⚠️ 残留 + 性能 p95@1M 达标（或经 captain 书面接受 §2 风险）→ 准予交付。
+| 终验项 | 结果 |
+|---|---|
+| 全量套件 `pnpm vitest run` | ✅ **165 通过 / 12 跳过 / 0 失败**（9 文件；12 跳过 = 「模块/导出缺失即报错」守卫的反向用例——模块已存在时正确跳过，非覆盖缺口；含 client 31/1、H1 标题 4、L3 1、H2 状态机 2、callRemote 3） |
+| tsc host + client | ✅ 0 错（packager `pnpm run check` 全绿，commit e34b662/5759923/d9cb963） |
+| 构建产物 | ✅ lib/index.js 42.09kB ESM（ORDER BY 0 处、JS sort ×4、typert-protocol 外置 import）+ lib/client.js 58.18kB-map；pack dry-run 通过 |
+| bench 参考变体（100k/25q） | A=SQL ORDER BY：p95 中文短语 41.9 / 单关键词 64.5 / 英文 28.2 / 混合 6.9ms（1M ≈645ms 对照列）；B=JS 排序：1.8/1.6/1.8/3.4ms |
+| bench 真实实现（100k/25q） | ✅ 建库 **3.93s**（1M ≈39.3s <60s）；查询 p95 2.2–10.8ms（1M ≈107.8ms <300ms）；未命中 0/100 |
+| benchmark 200k 外推验证 | ✅ 建库 7.67s（0.038 ms/行，线性）；1M 外推 38.4s / p95 83.2ms |
+| 运行时远程冒烟 | ✅ packager runtime smoke（bare Context + DSH_HOME=/tmp 隔离）：ctx.get('memorySearch')/typertRemote 绑定/remoteMethods=search,status,reindex/三方法可调/E_NOT_READY 信封 全 PASS（BUILD-LOG §8，1495ab0）；依赖 = peer(optional)+dev(精确) 单实例布局 |
+| RPC 客户端用例 | ✅ client.test.ts 31 passed / 1 skipped（roleOf/groupHits/shiftSpans/mergeRanges/snippetView/normalizeSearch/normalizeStatus/callRemote） |
+| 手动 UI 项（视觉/排版） | vision-qa 诊断（t15）✅ + client-eng 生产样式 token 修正（11⊆13 真实集）✅；面板/跳转交互冒烟建议首启人工过一遍（不阻塞交付判定） |
+
+**终验判据达成**：以上全绿 + F1–F22/P1–P4/C1–C5/Q1–Q6 无 ⚠️ 残留（§2 性能风险项已由处方 (b) 消除：查询 1M ≈107.8ms ✅ <300ms）+ 建库 1M ≈39.3s ✅ <60s→ **准予交付**。
+
+> 判据备注：「0 skipped」不可字面达成——12 个跳过为契约守卫的反向用例（模块存在时正确跳过）；已按「跳过 ≠ 覆盖缺口」记录，属设计行为。

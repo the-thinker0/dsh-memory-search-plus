@@ -63,7 +63,7 @@ const zh = {
   'settings.loading': '读取索引状态…',
   'settings.rebuild': '重建索引',
   'settings.rebuilding': '重建中…',
-  'settings.rebuilt': '索引重建完成',
+  'settings.reindexStarted': '已开始重建（后台进行中，刷新后可看进度）',
   'settings.rebuildFailed': '索引重建失败',
   'settings.reindexRunning': '索引重建已在进行中',
 } as const
@@ -103,7 +103,7 @@ const en = {
   'settings.loading': 'Reading index status…',
   'settings.rebuild': 'Rebuild index',
   'settings.rebuilding': 'Rebuilding…',
-  'settings.rebuilt': 'Index rebuilt',
+  'settings.reindexStarted': 'Rebuild started (running in background; check progress after refresh)',
   'settings.rebuildFailed': 'Index rebuild failed',
   'settings.reindexRunning': 'A rebuild is already running',
 } as const

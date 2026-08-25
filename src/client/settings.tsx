@@ -61,8 +61,14 @@ export function SearchSettings({ t, remote }: SettingsProps) {
             : 'reindex failed'
         throw new Error(message)
       }
-      // Contract: { ok: true, started } — started=false means already running.
-      setNotice({ text: record?.started === false ? t('settings.reindexRunning') : t('settings.rebuilt'), failed: false })
+      // Contract: { ok: true, started } — started=false means already running;
+      // started=true only launches the background rebuild, so the notice says
+      // so (completion is judged by status().building===false via refresh /
+      // panel polling — never by this one-shot acknowledgement).
+      setNotice({
+        text: record?.started === false ? t('settings.reindexRunning') : t('settings.reindexStarted'),
+        failed: false,
+      })
       await refresh()
     } catch {
       setNotice({ text: t('settings.rebuildFailed'), failed: true })

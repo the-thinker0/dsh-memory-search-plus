@@ -21,7 +21,7 @@
  *    （持久水印 + 脏标记，SearchIndex 附加 API，非破坏性）。
  */
 
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, renameSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { tokenize, buildFtsQuery } from './tokenizer.ts'
@@ -131,8 +131,29 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
     db.exec('PRAGMA synchronous=NORMAL')
     ensureSchema(db)
   } catch (error) {
-    warn(`[memory-search] SQLite 打开/建表失败，降级为内存索引: ${error instanceof Error ? error.message : String(error)}`)
-    return createMemoryIndex(warn)
+    // Grok P2/G2 修复：坏库不直接降级内存（否则重启反复撞同一坏文件、持久索引报废）。
+    // 先改名备份 index.db.bak-<ts>，再重试一次新建；仍失败才降级内存并记录两路径。
+    if (dbPath !== ':memory:') {
+      try {
+        const backupPath = `${dbPath}.bak-${Date.now()}`
+        renameSync(dbPath, backupPath)
+        warn(`[memory-search] SQLite 打开失败，坏库已备份为 ${backupPath}，重建文件库`)
+        db = new DatabaseSync(dbPath)
+        db.exec('PRAGMA journal_mode=WAL')
+        db.exec('PRAGMA synchronous=NORMAL')
+        ensureSchema(db)
+      } catch (retryError) {
+        warn(
+          `[memory-search] SQLite 打开/建表失败（备份重建也失败），降级为内存索引: ` +
+            `${retryError instanceof Error ? retryError.message : String(retryError)}（原错误: ` +
+            `${error instanceof Error ? error.message : String(error)}）`,
+        )
+        return createMemoryIndex(warn)
+      }
+    } else {
+      warn(`[memory-search] 内存库打开/建表失败，降级为内存索引: ${error instanceof Error ? error.message : String(error)}`)
+      return createMemoryIndex(warn)
+    }
   }
 
   const selectState = db.prepare('SELECT session_id, max_seq, dirty, built_at, docs FROM session_state WHERE session_id = ?')

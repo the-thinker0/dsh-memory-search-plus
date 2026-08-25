@@ -58,6 +58,8 @@
     "build": "tsdown",
     "typecheck": "tsc -p tsconfig.host.json && tsc -p tsconfig.client.json",
     "test": "vitest run",
+    "bench": "node scripts/bench.mjs --impl lib/index.js",
+    "stress": "node scripts/stress.mjs --impl lib/index.js",
     "check": "pnpm run typecheck && pnpm run build && pnpm pack --dry-run"
   },
   "dependencies": {

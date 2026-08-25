@@ -93,25 +93,42 @@ async function waitForSession(
   return null
 }
 
-export interface TextMarkSession {
-  restore(): void
+const HIGHLIGHT_NAME = 'dsh-msp'
+const MAX_RANGES = 200
+
+/** Shadowy face of the CSS Custom Highlight registry (guarded — the API is
+ * absent in older engines; we never touch DOM text nodes either way). */
+interface HighlightRegistryLike {
+  set(name: string, highlight: unknown): unknown
+  delete(name: string): boolean
 }
 
-let activeMarks: HTMLSpanElement[] = []
+class HighlightCtorProbe {
+  constructor(..._ranges: Range[]) {}
+}
+
+function highlightRegistry(): HighlightRegistryLike | null {
+  if (typeof CSS === 'undefined') return null
+  const registry = (CSS as unknown as { highlights?: HighlightRegistryLike }).highlights
+  if (registry === undefined || typeof registry.set !== 'function') return null
+  const highlightCtor = (window as unknown as { Highlight?: typeof HighlightCtorProbe }).Highlight
+  if (typeof highlightCtor !== 'function') return null
+  return registry
+}
+
 let restoreTimer: number | undefined
 
-/** Remove every transient text mark (unload-safe; does not touch row flash). */
+/**
+ * Remove the transient CSS text highlight (unload-safe). Never touches the
+ * React-owned DOM — the highlight lives in the CSS Highlight registry.
+ */
 export function restoreTextMarks(): void {
   if (restoreTimer !== undefined) {
     window.clearTimeout(restoreTimer)
     restoreTimer = undefined
   }
-  for (const mark of activeMarks) {
-    const parent = mark.parentNode
-    if (parent === null) continue
-    parent.replaceChild(document.createTextNode(mark.textContent ?? ''), mark)
-  }
-  activeMarks = []
+  const registry = highlightRegistry()
+  if (registry !== null) registry.delete(HIGHLIGHT_NAME)
 }
 
 /** Remove any leftover `data-mhsp-target` row-flash attributes. */
@@ -121,39 +138,40 @@ export function clearTargetFlash(): void {
   }
 }
 
-/** Wrap case-insensitive occurrences of `needle` in text nodes under `root`. */
+/**
+ * Highlight case-insensitive occurrences of `needle` in text nodes under
+ * `root` via the CSS Custom Highlight API (ranges over the EXISTING text
+ * nodes — no node splitting, no DOM mutation, so React's tree is untouched;
+ * same crash class as R1 is therefore impossible). When the API is absent,
+ * the row flash (`data-mhsp-target`) is the only highlight and returns.
+ * The registered highlight clears itself after ~2.5 s (or on unmount).
+ */
 function highlightText(root: HTMLElement, needle: string): void {
   restoreTextMarks()
   const trimmed = needle.trim()
   if (trimmed === '') return
+  const registry = highlightRegistry()
+  if (registry === null) return
   const lowerNeedle = trimmed.toLowerCase()
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-  const targets: Text[] = []
-  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+  const ranges: Range[] = []
+  for (let node = walker.nextNode(); node !== null && ranges.length < MAX_RANGES; node = walker.nextNode()) {
     const text = node as Text
-    if ((text.nodeValue ?? '').toLowerCase().indexOf(lowerNeedle) >= 0) targets.push(text)
-  }
-  const marks: HTMLSpanElement[] = []
-  for (const node of targets) {
-    const hay = node.nodeValue ?? ''
+    const hay = text.nodeValue ?? ''
     const lowerHay = hay.toLowerCase()
-    const fragment = document.createDocumentFragment()
-    let cursor = 0
-    let index = lowerHay.indexOf(lowerNeedle, cursor)
-    while (index >= 0) {
-      if (index > cursor) fragment.appendChild(document.createTextNode(hay.slice(cursor, index)))
-      const mark = document.createElement('mark')
-      mark.className = 'msp-textmark'
-      mark.textContent = hay.slice(index, index + trimmed.length)
-      fragment.appendChild(mark)
-      marks.push(mark)
-      cursor = index + trimmed.length
-      index = lowerHay.indexOf(lowerNeedle, cursor)
+    let index = lowerHay.indexOf(lowerNeedle, 0)
+    while (index >= 0 && ranges.length < MAX_RANGES) {
+      const range = document.createRange()
+      range.setStart(text, index)
+      range.setEnd(text, index + trimmed.length)
+      ranges.push(range)
+      index = lowerHay.indexOf(lowerNeedle, index + trimmed.length)
     }
-    if (cursor < hay.length) fragment.appendChild(document.createTextNode(hay.slice(cursor)))
-    node.parentNode?.replaceChild(fragment, node)
   }
-  activeMarks = marks
+  if (ranges.length === 0) return
+  const HighlightCtor = (window as unknown as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight
+  if (typeof HighlightCtor !== 'function') return
+  registry.set(HIGHLIGHT_NAME, new HighlightCtor(...ranges))
   restoreTimer = window.setTimeout(() => restoreTextMarks(), TEXT_MARK_MS)
 }
 

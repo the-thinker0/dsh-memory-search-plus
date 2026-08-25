@@ -122,3 +122,11 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 - 冻结构建：`pnpm run check` 全绿（tsc host/client 0 错）；lib/index.js **43.09 kB**（gzip 13.34）、lib/client.js 58.18 kB（gzip 15.53）+ map；pack --dry-run 正确。
 - **冻结线**：本轮为最终产物；后续仅更新文档/发布材料，不再改动代码与 lib 重建。
 - 下一步：qa 背书（`node scripts/bench.mjs --impl lib/index.js` 复测 + 结论写入 REVIEW.md）→ captain 正式安装。
+
+## 13. Grok 修复后最终重建（2026-08-26 · captain 指令）
+
+- 三层 Grok 修复已入 src（client-eng×3 + captain×3：世代循环 / started / G2-bak；qa 并行补测试缺口）。
+- `pnpm run check` 全绿：tsc host/client 0 错；lib/index.js **44.67 kB**（gzip 13.72，含三层 fix）、lib/client.js **58.80 kB**（gzip 15.82）+ map；pack --dry-run 通过。
+- vitest 快速复核：**165 通过 / 12 跳过 / 0 失败**（9 个文件，922ms）。
+- package.json 新增脚本（qa）：`bench` = `node scripts/bench.mjs --impl lib/index.js`、`stress` = `node scripts/stress.mjs --impl lib/index.js`（有界压力测试：1M 规模贵路径模拟，不堆 TB 数据）。
+- 状态：本提交为 Grok 修复后的最新产物；captain 将执行重装（remove+add）+ `pnpm stress` 三种模式压力测试后再请重启验收。

@@ -419,7 +419,10 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
             <ul className="msp-hit-list">
               {group.items.map((hit) => {
                 const view = snippetView(hit)
-                const key = `${hit.sessionId}:${hit.anchorKey}`
+                // seq is the idempotent-unique per-session key: tool/call and
+                // tool/result share an anchorKey and empty-anchor hits repeat
+                // `${sessionId}:''` — both would collide on anchorKey.
+                const key = `${hit.sessionId}:${hit.seq}`
                 const busy = busyKey === key
                 // Non-locatable hits (anchorKey null: todo/write, turn/end, …)
                 // are shown but never jump — rendered as a static row.

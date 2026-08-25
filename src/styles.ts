@@ -228,10 +228,11 @@ export const STYLES = `
   from { outline: 2px solid var(--dsw-alias-brand-primary, #4c8dff); outline-offset: 4px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 12%, transparent); }
   to { outline: 2px solid transparent; outline-offset: 10px; background: transparent; }
 }
-mark.msp-textmark {
-  padding: 0 1px; margin: 0 -1px; border-radius: 3px;
+/* CSS Custom Highlight for the in-conversation query match (jump.tsx):
+   ranges live in the Highlight registry, no DOM nodes are touched. */
+::highlight(dsh-msp) {
   background: var(--dsw-alias-brand-primary, #4c8dff);
-  color: #fff;
+  color: var(--dsw-alias-bg-base, #ffffff);
 }
 @media (prefers-reduced-motion: reduce) {
   [data-mhsp-target] { animation: none; outline: 2px solid var(--dsw-alias-brand-primary, #4c8dff); outline-offset: 4px; }

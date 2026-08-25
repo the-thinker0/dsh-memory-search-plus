@@ -200,8 +200,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
 
       const probeTimer = setInterval(() => {
         if (this.servicesReady() && !this.started) {
-          this.started = true
-          this.startup()
+          void this.startup()
         }
       }, SERVICE_PROBE_INTERVAL_MS)
       disposers.push(() => clearInterval(probeTimer))
@@ -223,8 +222,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
       })
 
       if (this.servicesReady() && !this.started) {
-        this.started = true
-        this.startup()
+        void this.startup()
       }
 
       return () => {
@@ -259,12 +257,30 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // -------------------------------------------------------------------------
   // H2 启动模型：空库 → 全量重建；非空库 → 只 reconcile（断点续建/不重复已建）
   // -------------------------------------------------------------------------
-  private startup(): void {
+  private async startup(): Promise<void> {
+    // Grok P3 修复：started 在启动真正开始后置位；失败复位，由探针/下轮重试，
+    // 避免 listSessions 一次失败后首建空窗钉死到 5 分钟 reconcile。
     const status = this.index.status()
     if (status.indexedDocs === 0 && status.indexedSessions === 0) {
-      void this.rebuildAll()
+      try {
+        await this.rebuildAll()
+        this.started = true
+      } catch (error) {
+        this.started = false
+        console.warn(
+          `[memory-search] 首次全量重建失败（等待后续重试）: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     } else {
-      void this.reconcile()
+      this.started = true
+      try {
+        await this.reconcile()
+      } catch (error) {
+        this.started = false
+        console.warn(
+          `[memory-search] reconcile 失败（等待后续重试）: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
   }
 
@@ -312,36 +328,49 @@ class MemorySearchRemoteService extends TypertRemoteService {
     if (this.rebuildingSessions.has(sessionId)) return
     this.rebuildingSessions.add(sessionId)
     try {
-      const sessionQuery = this.queryService()
-      if (sessionQuery === undefined) return
-      let docs: RebuildDoc[] = []
-      try {
-        docs = (await sessionQuery.filterEvents(sessionId, [])) as RebuildDoc[]
-      } catch (error) {
-        console.warn(
-          `[memory-search] filterEvents(${sessionId}) 失败: ${error instanceof Error ? error.message : String(error)}`,
-        )
-        return
+      // Grok P1 修复：重建期间再次压缩/剪裁产生的 dirty 不可被本遍吞掉——
+      // 每遍结束前复查 dirty，仍脏则再跑（上限 3 遍防死循环，超限留脏给 reconcile）。
+      for (let pass = 0; pass < 3; pass++) {
+        const sessionQuery = this.queryService()
+        if (sessionQuery === undefined) return
+        let docs: RebuildDoc[] = []
+        try {
+          docs = (await sessionQuery.filterEvents(sessionId, [])) as RebuildDoc[]
+        } catch (error) {
+          console.warn(
+            `[memory-search] filterEvents(${sessionId}) 失败: ${error instanceof Error ? error.message : String(error)}`,
+          )
+          return
+        }
+        const anchorBySeq = new Map<number, string | null>()
+        const rawEvents = await this.loadRawEvents(sessionId)
+        for (const event of rawEvents) {
+          if (event === null || typeof event !== 'object') continue
+          if (typeof event.seq !== 'number') continue
+          anchorBySeq.set(event.seq, anchorKeyFor(event))
+        }
+        const records: IndexRecord[] = docs.map((doc) => ({
+          sessionId,
+          seq: doc.seq,
+          type: doc.type,
+          time: doc.time,
+          surface: doc.surface,
+          text: doc.text,
+          anchorKey: anchorBySeq.get(doc.seq) ?? null,
+        }))
+        await this.index.upsertRecords(records, [sessionId])
+        const stillDirty =
+          this.dirtySessions.has(sessionId) ||
+          (typeof this.index.sessionState === 'function' &&
+            this.index.sessionState(sessionId)?.dirty === 1)
+        if (!stillDirty) {
+          this.index.clearSessionDirty(sessionId)
+          this.dirtySessions.delete(sessionId)
+          return
+        }
+        console.warn(`[memory-search] ${sessionId} 重建完成但期间再次变脏，重跑第 ${pass + 2} 遍`)
       }
-      const anchorBySeq = new Map<number, string | null>()
-      const rawEvents = await this.loadRawEvents(sessionId)
-      for (const event of rawEvents) {
-        if (event === null || typeof event !== 'object') continue
-        if (typeof event.seq !== 'number') continue
-        anchorBySeq.set(event.seq, anchorKeyFor(event))
-      }
-      const records: IndexRecord[] = docs.map((doc) => ({
-        sessionId,
-        seq: doc.seq,
-        type: doc.type,
-        time: doc.time,
-        surface: doc.surface,
-        text: doc.text,
-        anchorKey: anchorBySeq.get(doc.seq) ?? null,
-      }))
-      await this.index.upsertRecords(records, [sessionId])
-      this.index.clearSessionDirty(sessionId)
-      this.dirtySessions.delete(sessionId)
+      console.warn(`[memory-search] ${sessionId} 连续 3 遍重建仍未收敛，保留 dirty 交 reconcile 处理`)
     } finally {
       this.rebuildingSessions.delete(sessionId)
     }

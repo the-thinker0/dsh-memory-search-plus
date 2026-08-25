@@ -25,7 +25,12 @@ function opt(name, dflt) {
   const i = args.indexOf(name);
   return i >= 0 ? (i + 1 < args.length ? args[i + 1] : dflt) : dflt;
 }
-const ROWS = Number(opt('--rows', 100_000));
+const ROWS_RAW = Number(opt('--rows', 100_000));
+const ROWS_CAP = 200_000;
+const ROWS = Number.isFinite(ROWS_RAW) ? Math.min(ROWS_CAP, Math.max(1, ROWS_RAW)) : 100_000;
+if (ROWS_RAW > ROWS_CAP) {
+  console.error(`[bench] --rows ${ROWS_RAW} 超过安全顶 ${ROWS_CAP}，已截断。更大的 MATCH 压力请用 scripts/stress.mjs，不要靠堆行数。`);
+}
 const SESSIONS = Number(opt('--sessions', 1_000));
 const QUERIES = Number(opt('--queries', 100));
 const SEED = Number(opt('--seed', 20260825));
