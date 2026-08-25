@@ -1,0 +1,60 @@
+/**
+ * RPC 层标题升级单测（H1，t11 修复后锁定）。
+ *
+ * 真实形状：readTitleSnapshots → [{sessionId, status, value?: {title?: {title?}}}]
+ * 断言：
+ *  1. 真实形状输入 → sessionTitle 被替换为真实标题；
+ *  2. readTitleSnapshots rejected → 回退 id 前 8 位（值不变）；
+ *  3. 观测缺失/空标题 → 保留回退；扁平旧形状防御兼容仍生效。
+ */
+import { describe, it, expect } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { loadModule, notLoaded, hasExport } from '../helpers/load-module';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const mod = await loadModule(join(here, '..', '..', 'src', 'index.ts'));
+
+describe.skipIf(notLoaded(mod))('RPC 层标题升级 (src/index.ts)', () => {
+  it('导出 applyTitleObservations / upgradeTitlesWith', () => {
+    expect(hasExport(mod, 'applyTitleObservations')).toBe(true);
+    expect(hasExport(mod, 'upgradeTitlesWith')).toBe(true);
+  });
+
+  const makeHit = (sessionId: string, fallback: string) => ({
+    sessionId, sessionTitle: fallback, seq: 1, type: 'user/message', role: 'user',
+    time: 1, anchorKey: 'k', text: 't', snippet: 't', spans: [], matchCount: 1,
+  });
+
+  it('真实形状输入 → sessionTitle = 真实标题', async () => {
+    const hits = [makeHit('ses-aaaaaaaa', 'ses-aaaa'), makeHit('ses-bbbbbbbb', 'ses-bbbb')];
+    const observations = [
+      { sessionId: 'ses-aaaaaaaa', status: 'fulfilled', value: { session: {}, title: { title: '搜索插件会话', messageSeqs: [1], source: { kind: 'fallback' }, eventSeq: 1, updatedAt: 1 } } },
+      { sessionId: 'ses-bbbbbbbb', status: 'rejected', value: undefined },
+    ];
+    await (mod.mod as any).upgradeTitlesWith(hits, async () => observations);
+    expect(hits[0].sessionTitle).toBe('搜索插件会话');
+    expect(hits[1].sessionTitle).toBe('ses-bbbb'); // rejected 观测 → 回退保留
+  });
+
+  it('readTitleSnapshots rejected → 全部回退 id 前 8 位（值不变）', async () => {
+    const hits = [makeHit('ses-cccccccc', 'ses-cccc')];
+    await (mod.mod as any).upgradeTitlesWith(hits, async () => { throw new Error('boom'); });
+    expect(hits[0].sessionTitle).toBe('ses-cccc');
+  });
+
+  it('扁平旧形状防御兼容（title 字符串）仍生效', () => {
+    const hits = [makeHit('ses-dddddddd', 'ses-dddd')];
+    (mod.mod as any).applyTitleObservations(hits, [{ sessionId: 'ses-dddddddd', title: '扁平标题' }]);
+    expect(hits[0].sessionTitle).toBe('扁平标题');
+  });
+
+  it('空标题/无观测 → 保留回退', () => {
+    const hits = [makeHit('ses-eeeeeeee', 'ses-eeee')];
+    (mod.mod as any).applyTitleObservations(hits, [
+      { sessionId: 'ses-eeeeeeee', status: 'fulfilled', value: { title: { title: '' } } },
+      { sessionId: 'other', status: 'fulfilled', value: { title: { title: '别家' } } },
+    ]);
+    expect(hits[0].sessionTitle).toBe('ses-eeee');
+  });
+});

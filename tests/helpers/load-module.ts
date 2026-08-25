@@ -22,7 +22,9 @@ export async function loadModule(specifier: string): Promise<LoadedModule> {
     let mod: Record<string, unknown> | null = null;
     let error: string | null = null;
     try {
-      const imported = await import(/* @vite-ignore */ specifier);
+      // 注意：不能使用 /* @vite-ignore */ —— 那会走 Node 原生 import，
+      // 无法加载 .ts/.tsx（且绕过 vite 转换）。绝对路径交由 vite-node 解析。
+      const imported = await import(specifier);
       mod = imported as Record<string, unknown>;
     } catch (err) {
       error = err instanceof Error ? `${err.name}: ${err.message}` : String(err);

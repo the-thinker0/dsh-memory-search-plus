@@ -93,8 +93,9 @@ describe('fixtures/session-basic.json', () => {
   assertSessionShape(session);
 
   it('包含真实会话充分覆盖（turn/tool/todo/error/中英混合）', () => {
+    expect(session.session.type).toBe('session'); // 会话头（不在 events 数组内）
     const types = new Set(session.events.map((e: any) => e.type));
-    for (const t of ['session', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'todo/write', 'turn/end', 'turn/start', 'step/start', 'assistant/chunk', 'session/title', 'request/header']) {
+    for (const t of ['user/message', 'assistant/message', 'tool/call', 'tool/result', 'todo/write', 'turn/end', 'turn/start', 'step/start', 'assistant/chunk', 'session/title', 'request/header']) {
       expect(types.has(t), `缺少类型 ${t}`).toBe(true);
     }
     // 中英混合文本存在（搜索用例）
@@ -161,7 +162,7 @@ describe('fixtures/tokenizer-cases.json', () => {
   const cases = fx('tokenizer-cases.json');
   it('覆盖要求的分词场景', () => {
     const inputs = cases.map((c: any) => c.input);
-    for (const s of ['查找聊天记录', 'Chat History 搜索', 'Hello, World!', '', 'a*b/(c^d):"e"', '中文English混合123', 'hello WORLD']) {
+    for (const s of ['查找聊天记录', 'Chat History 搜索', 'Hello, World!', '', 'a*b/(c^d):"e"', '中文English混合123', 'Hello 世界 hello WORLD']) {
       expect(inputs.includes(s), `缺少分词输入 ${JSON.stringify(s)}`).toBe(true);
     }
   });

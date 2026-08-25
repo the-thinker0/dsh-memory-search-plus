@@ -18,7 +18,7 @@
 
 | # | 目标 | 验收标准（Acceptance） |
 |---|------|------------------------|
-| A1 | 首次全量索引 | 10 000 会话 / 100 万条消息 < 60 s（单机、磁盘 WAL、冷启动） |
+| A1 | 首次全量索引 | 写入侧 ≥ 16.7k 文档/s（1M 文档写入 < 60 s）；**端到端受平台读取路径限制**——实测 109 会话/49,595 文档串行 288 s（≈172 文档/s，瓶颈 dsh 服务端），并行化+断点续建后分钟级（见 §8） |
 | A2 | 查询延迟 | 典型查询（召回 300 候选、返回 ≤100 命中）p95 < 300 ms |
 | A3 | 增量 | 增量路径只改动变化部分；重启后不重复整库重建 |
 | A4 | 隐私 | 数据全部本地（`DSH_HOME` 下 SQLite），零网络、零遥测、不持久化会话标题 |
@@ -36,6 +36,8 @@
 | `listSessions()` | `SessionRecord[]`，形状 `{header:{version,id,createdAt,cwd,parentSession,origin,delegationDepth,agentPreset}, live, persisted}`；**sessionId 取 `record.header.id`**，新→旧 |
 | `filterEvents(sessionId, [])` | 返回 `[{sessionId,seq,type,time,surface,text}]`，实测类型覆盖 `user/message`、`assistant/message`、`tool/call`、`tool/result`；dsh 已按当前/被替换 surface 分类；**会话重建的事实源** |
 | `readTitleSnapshots(ids)` | 返回 `[{sessionId, status:'fulfilled'|'rejected', value?: {session, title?: {title,messageSeqs,source,eventSeq,updatedAt}}}]`；标题必须**按 status 逐项解析**（见 §5.4），不持久化 |
+| `sessionPersistence.readFrom(id, fromSeq)` | 实测返回 `{meta（同 SessionHeader 形）, events:[{type,seq,time,data}]}`，**无 surface 字段** → 增量追加自标 current、压缩检查点重建策略成立（§7） |
+| 建库端到端实测 | 109 会话 / 49,595 文档，`filterEvents` 串行共 288 s（≈172 文档/s），**瓶颈在平台读取路径**而非索引写入；实现要求会话级并行化 + 断点续建 + 重建期间 partial 响应（见 §8） |
 
 ---
 
@@ -72,7 +74,7 @@
 
 ┌────────────────────────── 读路径（Query） ──────────────────────────────────────┐
 │                                                                                │
-│  Client 搜索框 (input) ──debounce 300ms──▶ host.call('memory-search/search')   │
+│  Client 搜索框 (input) ──debounce 300ms──▶ remote.memorySearch.search(...)      │
 │                                                   │                            │
 │  Host: validate → tokenize(q) → 阶段1 FTS MATCH                                  │
 │         (surface='current' 优先, time DESC, LIMIT 300)                          │
@@ -101,17 +103,17 @@
 | 文件 | 职责 | 依赖/方向 | 备注 |
 |------|------|-----------|------|
 | `src/types.ts` | 全部 RPC 请求/响应/错误类型、事件类型常量、role/surface 枚举；**只含纯 JSON 类型** | 无 | 契约的唯一事实源 |
-| `src/extract.ts` | `extractText(event)`（复刻 dsh 语义）、`anchorKeyFor(event)`、`roleOf(type)`、`buildDoc(event, sessionId)`；纯函数 | 无 IO | 见 §4.4 |
-| `src/tokenizer.ts` | `tokenize(text): string[]`（Intl.Segmenter + 英文/数字 + CJK 二元组 + CJK 单字）、`queryToFts(tokens)`（引号包裹 + AND）；缓存 Segmenter | 无 IO | 见 §4.3 |
-| `src/indexer.ts` | `SqliteIndexer`（openDB/schema/事务插入/删会话/重建/watermark/reconcile）与 `MemoryIndexer`（降级后备），共同接口 `IndexBackend`；`createIndexBackend()` 工厂（try/catch 包裹 `node:sqlite`） | 依赖 `extract`/`tokenizer` | 见 §4/§7 |
-| `src/search.ts` | 二段式搜索：`recallStage1(backend, tokens)`、`verifyStage2(doc, q)`、`computeSpans(text, q, tokens)`、`buildSnippet(text, spans)`、`search(query, limit)`；纯函数尽量可独立测试 | 依赖 `tokenizer`/`types` | 见 §5 |
-| `src/index.ts` | 插件入口 `{name:'memory-search', inject:[], apply(ctx)}`：获取可选服务、注册 `harness.handle` 三个 JSON 方法、监听 `session/event`/`session/disposed`、启动与 5 分钟 timer、降级选择、`ctx.effect` 清理 | 依赖以上全部 | 见 §6/§9/§11 |
+| `src/extract.ts` | `extractSessionEventText(event)`（复刻 dsh 语义）、`contentText(content)`、`joinText(parts)`、`anchorKeyFor(event)`；纯函数 | 无 IO | 见 §4.4 |
+| `src/tokenizer.ts` | `tokenize(text): string[]`（Intl.Segmenter + 英文/数字 + CJK 二元组 + CJK 单字）、`buildFtsQuery(text): string`（每 token 双引号包裹 + 空格 join，FTS5 隐式 AND）；缓存 Segmenter | 无 IO | 见 §4.3 |
+| `src/indexer.ts` | 工厂 `createSearchIndex({dbPath?, sqliteModule?}) → SearchIndex`；内部 `SqliteIndexer`（WAL/事务/watermark/reconcile）与 `MemoryIndexer`（降级后备）双实现；导出 `IndexRecord`/`SearchHit` 类型；`sqliteModule` 注入（测试/降级，默认 try 包裹动态导入 `node:sqlite`） | 依赖 `extract`/`tokenizer`/`search` | 见 §4/§7 |
+| `src/search.ts` | 纯函数 `computeSpans(text, query)`（大小写不敏感、字符偏移、不重叠）、`buildSnippet(text, spans, radius=120)`；二段式组合逻辑归属 `SearchIndex.search` | 依赖 `tokenizer` | 见 §5 |
+| `src/index.ts` | 插件入口 `{name:'memory-search', inject:[], apply(ctx)}`：获取可选服务、经 `TypertRemoteService`+`@Remote` 暴露三个 JSON 方法（ADR-8）、监听 `session/event`/`session/disposed`、启动与 5 分钟 timer、降级选择、`ctx.effect` 清理 | 依赖以上全部 | 见 §6/§9/§11 |
 
 ### 3.2 Client 侧（浏览器，产物 `lib/client.js`，`window.__ModuleLoader__.load` 包装）
 
 | 文件 | 职责 |
 |------|------|
-| `src/client.tsx`（或 `src/client/index.tsx`） | 插件入口：注册 `sidebar.footer.action` 搜索 pill、`shell.overlay` 结果面板、`Ctrl/Cmd+Shift+F` 快捷键、`locale.register('memorySearch', {zh,en})`；侧边栏"物理搬移"逻辑（见 t3/§6.3） |
+| `src/client.tsx`（或 `src/client/index.tsx`） | 插件入口：注册 `sidebar.footer.action` 搜索 pill、`shell.overlay` 结果面板、`Ctrl/Cmd+Shift+F` 快捷键、`locale.register('memorySearch', {zh,en})`、`inject ['remote','remote.memorySearch']`（ADR-8）；侧边栏 pill 的"自有容器 portal 落位"逻辑（见 §6.5 与 pill.tsx） |
 | `src/client/SearchOverlay.tsx` | 面板：输入框（自动 focus）、角色筛选 chips、结果计数、按会话分组列表、状态（搜索中/未找到/错误/索引初始化中） |
 | `src/client/HitCard.tsx` | 单条命中：角色 badge、时间、摘要渲染（spans→`<mark>`）、"N 处匹配" |
 | `src/client/useMessageJump.ts` | 点击命中跳转：`sessions.open` → `loadOlder` 循环 → 轮询 `[data-chat-anchor-key]` → scroll → 行闪烁 + 文本 `<mark>`（TreeWalker）+ 压缩替换 toast + 卸载清理 |
@@ -120,7 +122,7 @@
 
 ### 3.3 依赖边界规则
 
-- **Host 从不 import Client**；Client 只经 `host.call('memory-search/*')` 与 Host 通信。
+- **Host 从不 import Client**；Client 只经 `ctx.remote.memorySearch.*`（ADR-8 @Remote 通道）与 Host 通信。
 - **RPC 只传纯 JSON**：任何 Service/Session 对象不得进入参数、响应或日志对象（禁止对 live 对象 `JSON.stringify`/`structuredClone`/整体枚举；只读所需叶子字段）。
 - **Host 服务一律可选**：`ctx.get('sessionQuery')`、`ctx.get('sessionPersistence')`，判 `undefined` 并按 §9 降级。
 
@@ -130,9 +132,9 @@
 
 ### 4.1 数据库文件与 PRAGMA
 
-- 路径：`${process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')}/storages/memory-search/index.db`（`mkdir -p recursive`）。
+- 路径：`${process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')}/storages/memory-search/index.db`（`mkdir -p recursive`）；`dbPath: ':memory:'` 亦支持（QA 测试契约，内存库不持久化）。
 - 单进程写者假设：`DatabaseSync` 独占打开；若二次实例打开失败 → 降级内存模式并 `console.warn`。
-- `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA user_version=1;`
+- `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA user_version=1;`（`:memory:` 跳过 WAL；close 后重开同路径数据仍在——QA 测试契约）。
 - schema 版本双重记录：`PRAGMA user_version` + `meta` 表 `schema_version`（迁移入口，未来 v2/v3 兼容）。
 - 索引是**可重建缓存**：损坏时允许备份重建（见 §9），不做数据承诺。
 
@@ -147,7 +149,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ftsevents USING fts5(
   seq UNINDEXED,
   type UNINDEXED,                  -- 原始事件类型，如 'user/message'
   time UNINDEXED,                  -- 事件毫秒时间戳（number）
-  surface UNINDEXED,               -- dsh surface 分类：'current' | 'replaced' | 'log-only'
+  surface UNINDEXED,               -- dsh surface 分类（foldSurface 实测）：'current' | 'shadowed' | 'log-only'
   anchor_key UNINDEXED             -- 可定位消息的锚点键；不可定位为 NULL
 );
 
@@ -156,7 +158,8 @@ CREATE TABLE IF NOT EXISTS session_state (
   session_id  TEXT PRIMARY KEY,
   max_seq     INTEGER NOT NULL DEFAULT -1,  -- 已索引的最大原始 seq；-1=新建未索引
   dirty       INTEGER NOT NULL DEFAULT 0,   -- 1=需要整会话重建（压缩检查点/异常）
-  rebuilt_at  INTEGER NOT NULL DEFAULT 0
+  built_at    INTEGER,             -- 最近一次整会话重建时间戳（列名以 QA 契约 builtAt 定稿）
+  docs        INTEGER NOT NULL DEFAULT 0 -- 会话文档数（物化计数，避免启动全表扫描）
 );
 
 -- 元信息 KV
@@ -170,10 +173,11 @@ CREATE TABLE IF NOT EXISTS meta (
 **契约规则（Rows 均为行为契约，实现不得偏离）**：
 
 1. 每个可抽取事件 = 一行 ftsevents；`extractText` 返回空串的事件**不索引**（结构性事件如 `step/start`、`assistant/chunk`、`turn/start`、`request/header` 与空文本跳过）。
-2. 同一会话内 `(seq, surface)` 视为唯一键；重建/去重时 `surface='current'` 优先，其他版本保留（客户端可显示"已替换"）。
-3. 插入/删除**必须同步更新** `session_state.max_seq`（插入取事件 seq；整会话重建后取重建源的最大 seq；删会话则删除行）。
-4. 全量重建 = 事务分批（建议每批 500 ~ 1000 行），每批之间 `await setImmediate` 让出事件循环。
-5. FTS5 删除语义：**先收集 rowid 再逐条 DELETE**（`SELECT rowid FROM ftsevents WHERE session_id = ?` → `DELETE FROM ftsevents WHERE rowid = ?`），同一事务内完成；性能受限时可引入 `(session_id, seq) → rowid` 映射表（实现细节，非契约）。
+2. **幂等键 = `(sessionId, seq)`**（测试契约：同键重放不重复计数，仅更新该行）；同一 seq 存在多个 surface 版本时保留一条，优先级 `current > log-only > shadowed`。
+3. **shadowed 语义（实测确认）**：surface 实测值 `current` / `shadowed` / `log-only`（dsh `foldSurface`）；压缩检查点后旧表面为 `shadowed`。**`rebuildSessionIds` 指定的整会话重建必须丢弃该会话 `surface==='shadowed'` 的记录**，保留 current/log-only（被压缩替换的消息已不可见/不可定位，不得成为幽灵命中）。调用方约定：凡来自 `filterEvents` 的全量记录集一律以 `rebuildSessionIds` 传入（含首次全量建库）；来自 `session/event` 的增量记录不传（增量自标 `current`，无 shadowed，见 §7）。
+4. 插入/删除**必须同步更新** `session_state.max_seq`（插入取事件 seq；整会话重建后取重建源的最大 seq；删会话则删除行）。
+5. 全量重建 = 事务分批（建议每批 500 ~ 1000 行），每批之间 `await setImmediate` 让出事件循环。
+6. FTS5 删除语义：**先收集 rowid 再逐条 DELETE**（`SELECT rowid FROM ftsevents WHERE session_id = ?` → `DELETE FROM ftsevents WHERE rowid = ?`），同一事务内完成；性能受限时可引入 `(session_id, seq) → rowid` 映射表（实现细节，非契约）。
 
 ### 4.3 分词策略（tokenizer.ts）—— **契约**
 
@@ -189,8 +193,9 @@ tokenize(text: string): string[]
 ```
 
 - 中文词来自 Segmenter；bigram/单字是**召回冗余**，保证 substring 级命中（"聊天记录" 命中 "查找聊天记录"）。
-- 查询侧使用**同一函数**；FTS 查询串构造：`tokens.map(t => '"' + t + '"').join(' AND ')`——引号包裹规避 FTS 元字符（`" * ^ : ( )` 等），token 集合只含 `[\p{L}\p{N}]` 所以天然无引号；英文 token 已小写，与索引一致。
-- token 数量上限：查询取前 32 个（防极端长查询）；空 token 列表 = 空查询（阶段1 直接返回 0 候选；错误码 `E_EMPTY_QUERY` 由上层拒绝）。
+- 查询侧使用**同一函数**；FTS 查询构造 `buildFtsQuery(text: string): string`：`tokenize(text)` 后 `tokens.map(t => '"' + t + '"').join(' ')`（FTS5 空格 = 隐式 AND，与显式 `AND` 等价；测试契约要求引号外无运算符）。引号包裹规避 FTS 元字符（`" * ^ : ( )` 等），token 集合只含 `[\p{L}\p{N}]` 所以天然无引号；英文 token 已小写，与索引一致。
+- **≥2 字符 token 必须全部进入查询**；单字符 token 允许取舍但**推荐包含**（保证单字检索 recall，如查询 "聊"）。
+- token 数量上限：查询取前 32 个（防极端长查询）；空 token 列表 = 空查询（阶段1 直接返回 0 候选）→ **空查询返回 `ok:true + 空 hits`**（ADR-9 定案：不产生 `E_EMPTY_QUERY`）。
 - 单字 CJK 查询（如 "聊"）：token 为 "聊"，FTS `"聊"` 直接命中单字词项；无需 LIKE 兜底。
 
 ### 4.4 文本抽取与锚点（extract.ts）—— **契约**
@@ -221,7 +226,7 @@ tokenize(text: string): string[]
 ```
 SELECT rowid, text, session_id, seq, type, time, surface, anchor_key
 FROM ftsevents
-WHERE ftsevents MATCH ?              -- '"tok1" AND "tok2" ...'（queryToFts 输出）
+WHERE ftsevents MATCH ?              -- buildFtsQuery 输出：'"tok1" "tok2" ...'（隐式 AND）
 ORDER BY (surface = 'current') DESC, time DESC
 LIMIT 300;
 ```
@@ -234,36 +239,35 @@ LIMIT 300;
 
 对每个候选：
 
-1. 定义 `q` = 用户输入 `trim()` 后的串；`tokens` = `tokenize(q)`。
-2. **校验规则 V**（按序）：
-   - V-primary：`text.toLowerCase().includes(q.toLowerCase())`（短语/连续子串，中文 "聊天记录" 命中 "查找聊天记录"）；
-   - V-fallback（仅当 `q` 含空白，多关键词场景）：`tokens.every(t => text.toLowerCase().includes(t.toLowerCase()))`（AND 语义）。
-   - 均不通过 → 该候选丢弃（FTS 召回是模糊的，这里是精确闸门）。
-3. **spans**：`[start, end)` 字符偏移，**相对响应中的 `text` 字段**（即截断后的 text，见 §5.3），非重叠：
-   - V-primary：所有 `q_lc` 的不重叠出现位置（指针依次 `indexOf(q_lc, from)`）；
-   - V-fallback：每个 token 的不重叠出现集合，全部收集后按 start 排序，**合并重叠区间**（`next.start < prev.end`），相邻不合并。
-4. **snippet**：以首个 span 为中心的窗口 `start = max(0, firstSpanStart - 120)`、`end = min(text.length, firstSpanEnd + 120)`，`text.slice(start, end)`；**契约保证 `snippetStart = start`，即 snippet 是 text 在 `[snippetStart, snippetStart + snippet.length)` 的子串**（客户端可精确映射 spans→snippet 高亮；若实现未提供 `snippetStart`，客户端按 t3 规定从 text+spans 自行截取渲染，两者是同一窗口公式）。
-5. **matchCount**：全 text（截断前语义：见 §5.3）中 V 路径的总出现次数（V-primary 用 q_lc 计数；V-fallback 用各 token 计数之和）；仅用于 "N 处匹配" 提示。
-6. 命中保留字段：`{sessionId, sessionTitle, seq, type, role, time, anchorKey, text, snippet, snippetStart?, surface?, spans, matchCount}`（`snippetStart`/`surface` 为架构增补字段，见 §6.6 ADR；其余为既定契约）。
+1. 定义 `q` = 用户输入 `trim()` 后的串；`tokens` = `tokenize(q)`（空 → 直接丢弃）。
+2. **校验规则 V（逐词 AND，QA 测试契约确认）**：`tokens.every(t => text.toLowerCase().includes(t.toLowerCase()))`——**不得以整串 `indexOf(q)` 为主校验**（多词查询如 "聊天记录 会议" 整串必然 0 命中，违反多关键词 AND 验收）；短语查询（"会议安排"）tokenize 后逐词校验同样成立。
+   - 不通过 → 该候选丢弃（FTS 召回是模糊的，这里是精确闸门）。
+3. **spans（`computeSpans(text, q)`）**：`[start, end)` 字符偏移，**相对响应中 `text` 字段**（截断后，见 §5.3），大小写不敏感、不重叠、贪婪依序取出现位置（QA 测试契约硬断言：`h.text.slice(s, e)` === 匹配串）。多词场景：
+   - 先 `computeSpans(text, q)`（短语/连续子串精确定位，如 "聊天记录" → `[[5,9]]`）；
+   - 结果为空且 `tokens.length > 1`（词间空白导致不连续）：逐 token `computeSpans`，全部区间按 start 排序后**合并重叠区间**（`next.start < prev.end`），相邻不合并。
+4. **snippet（`buildSnippet(text, spans, radius=120)`）**：以首个 span 为中心窗口 `start = max(0, firstStart - 120)`、`end = min(text.length, firstEnd + 120)`，`text.slice(start, end)`。纯函数返回 `{snippet, spans, start}`——**其 spans 相对 snippet**（窗口内裁剪、偏移减 start），`start` 为 snippet 在 text 中的起点。spans 为空时 snippet = text 前 ≤240 字符前缀预览（start=0）。
+5. **命中字段中的 `spans` 仍为 text 相对**（QA 测试契约 `h.text.slice(s,e)`）；snippet 仅作展示预览（客户端按 §6.5 从 text+spans 自截窗口渲染，可忽略 snippet——两层语义见 §6.6 ADR-6）。
+6. **matchCount**：响应 text（截断后）上合并后的 span 数量；spans 为空则 0（客户端 "N 处匹配" 提示）。
+7. 命中保留字段（QA 测试契约 `SearchHit`）：`{sessionId, sessionTitle, seq, type, role, time, anchorKey, text, snippet, spans, matchCount}`——**不含 snippetStart/surface**（surface 仅在 search 选项层过滤，见 §6.6 ADR-2 修订）。
 
 ### 5.3 text 截断与偏移一致性（**契约**）
 
 - 入库 text 为完整抽取文本；响应中 `text` 截断为前 `MAX_TEXT_CHARS = 4000` 字符：`textRes = text.slice(0, 4000)`。
-- **所有偏移（spans、snippetStart）一律相对 `textRes`（截断后）计算**；匹配完全落在 4000 之后时该命中 spans 为空、`matchCount` 仍为全文本计数（客户端显示 "N 处匹配" 但无高亮）。
-- 不因截断丢命中（阶段 2 校验在截断前全文本执行，spans 计算在截断文本上做交集）。
+- **spans 一律相对 `textRes`（截断后）计算**（QA 测试契约：`h.text.slice(s, e)` 即匹配串；`h.text.length ≤ 4000`）。
+- 阶段 2 校验在截断前全文本执行（不因截断丢命中）；匹配完全落在 4000 之后时该命中保留但 spans 为空、matchCount=0。
 
 ### 5.4 排序、分组与标题（**契约**）
 
 - 命中列表按 `time DESC`，同 `time` 按 `seq DESC`（A5）。
 - 响应为**扁平命中数组**（`hits`），分组由 Client 完成（按 sessionId 分组，组内按 time DESC，组间以组内最大 time DESC）。
-- 标题**查询时**取：`sessionQuery.readTitleSnapshots(uniqueSessionIds)`（实测返回 `[{sessionId, status, value}]` 数组）→ 解析规则：`status === 'fulfilled' && value.title?.title ? value.title.title : sessionId.slice(0, 8)`（未 fulfilled、被 rejected 或 title 缺失（无标题事件）→ 回退 id 前 8 位）；**不持久化**（隐私 A4）。
+- **标题双层**：`indexer.search` 层以 `sessionId.slice(0, 8)` 回退填充（纯索引模块无 sessionQuery 访问权；QA 测试契约仅断言非空）；**RPC 层**再用 `sessionQuery.readTitleSnapshots(uniqueSessionIds)` 升级——`status === 'fulfilled' && value.title?.title ? value.title.title : 保持回退值`（rejected/缺标题不抛、不回退失败）；**不持久化**（隐私 A4）。
 - `truncated = hits.length >= limit`；`limit` 默认 100，范围 1–200（超出取 200）。
 
 ---
 
 ## 6. RPC 契约（JSON Methods）—— **契约**
 
-Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 经 `host.call(method, args)` 调用。
+传输载体为 `@Remote` 服务（ADR-8）：Host 经 `TypertRemoteService` 子类 + `@Remote(name)` 装饰器暴露方法（纯 JSON 往返），Client 经 `ctx.remote.memorySearch.<method>(args)` 调用（`inject ['remote','remote.memorySearch']`）。§6.1–6.3 的请求/响应 JSON 形状不随载体验证。
 
 ### 6.1 `memory-search/search`
 
@@ -277,18 +281,16 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
   truncated: boolean,
   hits: Array<{
     sessionId: string;
-    sessionTitle: string;      // 查询时 readTitleSnapshots；回退 id 前 8 位
+    sessionTitle: string;      // indexer 层回退 id 前 8 位；RPC 层由 readTitleSnapshots 升级（§5.4）
     seq: number;
     type: string;              // 原始事件类型 'user/message' | ...
     role: 'user' | 'assistant' | 'tool' | 'other';
     time: number;              // 毫秒时间戳
     anchorKey: string | null;  // null = 不可定位（仍可展示）
     text: string;              // ≤4000 字符（截断后）
-    snippet: string;           // 首匹配中心窗口；text 的 [snippetStart, snippetStart+len) 子串
-    snippetStart: number;      // snippet 在 text 中的起始偏移（架构增补，见 §6.6）
-    surface: string;           // 'current' | 'replaced' | 'log-only'（架构增补，见 §6.6）
-    spans: Array<[number, number]>;   // [start,end) 相对 text（§5.3 截断后），非重叠
-    matchCount: number;        // 全文本总出现次数（提示用）
+    snippet: string;           // 首匹配中心 ±120 窗口（展示预览；客户端按 text+spans 自截渲染）
+    spans: Array<[number, number]>;   // [start,end) 相对 text（§5.3 截断后），非重叠（QA 测试契约硬断言）
+    matchCount: number;        // 响应 text 上合并后 span 数（"N 处匹配"提示）
   }>
 }
 
@@ -296,7 +298,7 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 { ok: false, error: { code: 'E_*', message: string } }
 ```
 
-错误码：`E_EMPTY_QUERY`（query 空/超长）、`E_BAD_LIMIT`、`E_NOT_READY`（索引未就绪，见 §9）、`E_INTERNAL`（数据库异常；message 可含细节，不泄漏 live 对象）。
+错误码（ADR-9 收敛）：`E_NOT_READY`（索引未就绪，见 §9）、`E_INTERNAL`（数据库/内部异常；message 可含细节，不泄漏 live 对象）。空查询返回 `{ok:true, hits:[], truncated:false}`（不报错）；`limit` 非法取默认 100，超 200 取 200。
 
 ### 6.2 `memory-search/status`
 
@@ -323,6 +325,7 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 ### 6.4 方法注册与插件标识
 
 - Host 插件导出：`{ name: 'memory-search', inject: [], apply(ctx) }`（`name` 必须与 `cordis.patch.yml` 行 `id: memory-search` 一致——已验证参考插件 `dsh-conversation-landmarks` 同构）。
+- **传输载体（ADR-8）**：静态插件经 Cordis `@Remote` 服务暴露上述三方法（Host：`TypertRemoteService` + `@Remote(...)`；Client：`inject ['remote','remote.memorySearch']` → `ctx.remote.memorySearch.search/status/reindex`）；**不注册** `harness.handle`（动态插件专用通道）。
 - 服务为空时方法仍可注册：search/status 正常返回错误/状态，不抛异常。
 
 ### 6.5 Client 交互契约（与 Host 无关的本地行为）
@@ -335,11 +338,17 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 | ADR | 决策 | 理由 |
 |-----|------|------|
-| ADR-1 | 响应增加 `snippetStart` | "spans 是原 text 偏移"但客户端又要渲染 snippet，无起点偏移则映射不唯一（重复子串歧义）；一个字段使映射精确 |
-| ADR-2 | 响应增加 `surface` | 已入库字段，供"已替换"徽标与调试；不影响既定字段 |
+| ADR-1（修订） | **spans 相对 text**（QA 测试契约硬断言 `h.text.slice(s,e)`）；`snippetStart` **撤销**（不进响应，杜绝冗余字段；客户端按 §6.5 从 text+spans 自截窗口渲染，snippet 仅预览） | 测试契约已锁定语义；最小字段集 |
+| ADR-2（修订） | **surface 不入响应命中**；改为 `search(query, {surface?})` 选项过滤器（`'current'\|'shadowed'\|'log-only'\|'all'`，默认 all）；shadowed 在重建时被丢弃，命中几乎只剩 current/log-only，"已替换"徽标无意义 | QA 测试契约 SearchHit 无 surface；surface 过滤测试走选项层 |
 | ADR-3 | 新增 `session_state` 持久化表 | A3"重启后不重复整库重建"要求持久水印；内存 watermark 无法满足跨重启增量 |
-| ADR-4 | 多关键词 V-fallback AND 校验 | 阶段2 单一 `indexOf(q)` 会拒绝"聊天 记录"这类空白分隔查询，与 A5 多关键词矛盾 |
+| ADR-4（强化） | **阶段2 主路径 = 逐词 AND 校验**；整串 `indexOf(q)` 仅用于短语 spans 精确定位，不得作校验主路径 | 多词查询（"聊天记录 会议"）整串校验必 0 命中，违反 A5 多关键词 |
 | ADR-5 | schema 版本 = `user_version` + `meta.schema_version` 双写 | 迁移可编程化 |
+| ADR-6（新增） | **spans 两层语义**：`computeSpans` 返回 text 相对、命中 `SearchHit.spans` 为 text 相对（测试 `h.text.slice(s,e)`）；`buildSnippet` 纯函数返回 snippet 相对 spans + start（测试 `r.snippet.slice(s,e)`） | QA 各自断言，两层语义不矛盾：内部函数归一化给渲染用，命中层保持原偏移 |
+| ADR-7（新增） | `createSearchIndex({dbPath?, sqliteModule?})` 工厂 + `sqliteModule` 注入；`node:sqlite` 仅 try 包裹**动态导入**（禁止静态 import） | QA 降级测试依赖注入；静态守卫防真实缺失时插件加载失败 |
+| ADR-8（新增 · t6 裁定 · 同步船长指令） | **RPC 传输 = Cordis `@Remote` 服务**（Host：`TypertRemoteService` 子类 + `@Remote('search'\|'status'\|'reindex')` 装饰器，serviceKey/默认 wire 命名空间 `memorySearch`，`super(ctx,'memorySearch')`；Client：`inject ['remote','remote.memorySearch']` → `ctx.remote.memorySearch.*`），**不使用**动态插件 `harness.handle`/`host.call` 通道。**装饰器手动应用协议**：构建链（tsdown/rolldown）不转换 TS 装饰器——产物以生成代码手动 `applyRemoteMark` 应用 `Remote` 标记（lib/index.js 已含该包装），src 与 lib 语义必须保持一致 | 本插件为**静态插件**（`dsh plugin --profile web add`），@Remote 是静态插件官方通道——经 dsh-goal 生产先例逐字验证（Host `dsh-goal/lib/index.js:422/433-438/517`，Client `dsh-client-ui-goal/lib/client.js:372-373/419`）；harness 通道仅适用动态 Cordis 插件。§6.1–6.3 JSON 契约不变，仅传输载体变更；运行时可达性 A8.2 冒烟（预期通过，dsh-goal 同 profile 运行中）。**配置项 `ReindexConcurrency`**（全量重建并发，默认 4，范围 1–8，见 §8）作为本 ADR 的配置契约——**实现载体为环境变量 `DSH_MEMORY_SEARCH_REINDEX_CONCURRENCY`**（默认 4，clamp 1..8，已随 H3 实现生效） |
+| ADR-9（t6 裁定 · 随 t11 定稿） | **空查询 → `ok:true + 空 hits`**（不产生 `E_EMPTY_QUERY`）；错误码表收敛为实际产生的 `E_NOT_READY/E_INTERNAL`（移除 `E_EMPTY_QUERY/E_BAD_LIMIT`）；limit 校验统一 **1..200**（超界取 200） | 客户端不会发送空查询（面板拦截），空结果语义更友好；契约错误码须与实际产生一致 |
+| ADR-10（t6 裁定 · 终稿修订） | **schema 表名统一 = `ftsevents`** ✅；**FTS 查询串单一构造器 `buildFtsQuery`（queryTokens）定义定稿**：优先"词+二元组、**去 CJK 单字**"（性能：防高频单字"的我"等候选爆炸/召回噪声——船长/QA 取舍，QA 契约允许"单字取舍"）；**空集回退保护**：若去单字后 token 集合为空（纯单字/混合单字查询如 "3天"、"的 记"），**回退保留全部单字**，杜绝"空 FTS 查询 → 恒 0 命中"黑洞；单字符查询（如 "聊"）保留单字 | 契约唯一真相：表名与查询构造不允许分支；"去单字为主 + 空集回退"同时满足性能与 A5 中英混合召回正确性（QA 断言兼容：≥2 字符 token 必进，单字允许取舍且本定稿非空） |
+| ADR-11（t11 后 · QA bench 回归） | **热路径零聚合**：session_state 维护走内存 docs/maxSeq 增量（upsertOne O(1) 增减），删除热路径中 `COUNT(*)/MAX(seq) WHERE session_id=?`（FTS5 UNINDEXED 列=全表扫描，逐会话调用 → O(N²)，100k 建库 73.92s）；重建从 records 数组直算；兼容旧库物化改单次 `GROUP BY` | 保证 A1' 写入侧 ≥16.7k 文档/s（100k≈3.6s 基线回归回来）；§11 处方已写 REVIEW-architect.md |
 
 ---
 
@@ -347,7 +356,7 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 | 触发 | 行为 |
 |------|------|
-| `session/event(session, event)`（commit 后馈送） | `indexer.append(sessionId, event)`：先判定压缩检查点（`type==='user/message' && data.source?.kind==='plugin' && data.source?.plugin==='compact'`），命中 → `session_state.dirty=1` 并**异步整会话重建**（`filterEvents(sessionId, [])` 全量重建该会话）；否则：`extract → tokenize → INSERT`（附 anchor/role/surface），更新 `max_seq`。写入按 debounce 300 ms 批量（事务），事件循环不被单条阻塞 |
+| `session/event(session, event)`（commit 后馈送） | `indexer.append(sessionId, event)`：先判定压缩检查点（主判据 `type==='user/message' && data.source?.kind==='plugin' && data.source?.plugin==='compact'`；佐证 `surfaceOp={op:'replace',start,end}` + `sourceEventSeqs`——dsh 0.1.1 实测未观察到 `type:'compaction'` 事件），命中 → `session_state.dirty=1` 并**异步整会话重建**（`filterEvents(sessionId, [])` 全量重建该会话，`rebuidSessionIds=[sessionId]` → shadowed 丢弃）；否则：`extract → tokenize → upsertRecords([record])`（增量自标 `surface='current'`），更新 `max_seq`。写入按 debounce 300 ms 批量（事务），事件循环不被单条阻塞 |
 | `session/disposed(session)` | 删除该会话全部 ftsevents 行 + `session_state` 行；`indexedSessions/indexedDocs` 相应回调 |
 | `session/created` | 仅登记 `session_state` 占位行（max_seq=-1），不预抽取 |
 | 插件启动（apply） | `openDB → ensureSchema →` 空库（无任何 ftsevents 行且无 built_at）则**全量重建**：`sessionQuery.listSessions()` → 逐会话（**`sessionId = record.header.id`**）`filterEvents(sessionId, [])` → 事务分批插入；非空库 → **增量复核**（见下） |
@@ -366,15 +375,16 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 | 场景 | 预算 | 测量 |
 |------|------|------|
-| A1 全量建库 10000 会话/1M 消息（10 万条规模外推） | **< 60 s**（≥ 16.7k 事件/s） | `scripts/bench.mjs`（10 万条：目标 < 8 s，含 extract+tokenize+事务插入） |
-| A2 查询 p95（1M doc，召回 300，limit 100） | **< 300 ms**（典型 < 100 ms） | bench：中文短语/英文/多关键词各 100 次 |
+| A1 全量建库（端到端） | **查询 < 300 ms 不变；建库受平台读取路径限制**：实测 109 会话/49,595 文档串行 288 s（≈172 文档/s，瓶颈 dsh `filterEvents` 服务端，非索引写入）。**要求**：会话级并行化（配置项 `ReindexConcurrency`，默认 4，范围 1–8；载体 env `DSH_MEMORY_SEARCH_REINDEX_CONCURRENCY`）、断点续建（`session_state` 标记，中断/重启后从断点继续，不重复已建会话）、重建期间 partial 响应（`building=true` 时 search 可查已索引部分）——并行化后分钟级 | 端到端计时 + `scripts/bench.mjs` |
+| A1' 索引写入侧（隔离测量，不含 dsh 服务） | **≥ 16.7k 文档/s**（10 万条模拟数据 < 8 s，含 extract+tokenize+事务插入） | `scripts/bench.mjs`（10 万条模拟数据直连 node:sqlite） |
+| A2 查询 p95（1M doc，召回 300，limit 100） | **< 300 ms**（典型 < 100 ms；写入侧指标，不受平台读取影响） | bench：中文短语/英文/多关键词各 100 次 |
 | 增量单事件摊薄 | < 1 ms（debounce 批量后） | 10 万增量事件计时 |
-| 单会话重建（≤ 数千事件） | < 1 s | 单元测试计时 |
+| 单会话重建（≤ 数千事件） | < 1 s（不含 filterEvents 读取时间） | 单元测试计时 |
 | 响应传输 | hits 总 text ≤ 4000×100 = 400 KB 上限（snippet 远小于） | — |
 
-**预算分解**：阶段1 FTS MATCH（索引在磁盘、WAL、`synchronous=NORMAL`）≈ 数 ms；阶段2 300 × `indexOf`（平均文本数百字符）≈ 个位数 ms；标题 `readTitleSnapshots` 每查询一次（唯一会话数 ≤ hits 数）——1M 规模下全部落在 300 ms 内；reconcile 周期内不阻塞主查询（批量 + setImmediate 让出）。
+**预算分解**：阶段1 FTS MATCH（索引在磁盘、WAL、`synchronous=NORMAL`）≈ 数 ms；阶段2 300 × `indexOf`（平均文本数百字符）≈ 个位数 ms；标题 `readTitleSnapshots` 每查询一次（唯一会话数 ≤ hits 数）——全部落在 300 ms 内；reconcile 周期内不阻塞主查询（批量 + setImmediate 让出）。**注意**：建库端到端延迟由平台读取路径主导，写入侧吞吐再高也无法改变该瓶颈——因此验收聚焦于**查询延迟（A2）**与**写入侧吞吐（A1'）**，端到端建库时间以"并行+断点续建后的实际测量"为准（A1 修正为分钟级论证）。
 
-**测试基准**：QA 用 10 万条夹具在 CI 机器上跑；1M 外推由线性关系论证（t5）。
+**测试基准**：QA 用 10 万条模拟数据在 CI 机器上跑（直接驱动 node:sqlite，隔离测量写入侧）；端到端建库在真实部署上抽样计时（109 会话实测 288 s 串行 → 并行后预期显著下降），并记录并发度配置与结果（t5）。
 
 ---
 
@@ -382,7 +392,7 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 | 故障 | 行为 |
 |------|------|
-| `node:sqlite` import 失败 / `DatabaseSync` open 失败 / schema 建表失败 | **内存降级**：`MemoryIndexer`（`Map<sessionId, Doc[]>`；同一 extract/tokenize/verify/spans 管线；阶段1 线性扫描 token 命中；无持久化）；`console.warn` 一次；`status.degraded=true`；插件仍加载、UI 仍可搜索；`reindex` 重建内存索引。**绝不 throw 导致插件加载失败** |
+| `node:sqlite` import 失败（try 包裹**动态导入**，禁止静态 import）/ `DatabaseSync` open 失败 / schema 建表失败 | **内存降级**：`MemoryIndexer`（`Map<sessionId, Doc[]>`；同一 extract/tokenize/verify/spans 管线；阶段1 线性扫描 token 命中；无持久化）；`console.warn` 一次；`status.degraded=true`；插件仍加载、UI 仍可搜索；`reindex` 重建内存索引。**绝不 throw 导致插件加载失败**；`sqliteModule: null` 注入等价触发（QA 测试契约） |
 | DB 文件损坏（open/查询抛错） | 重试一次；仍失败 → 将原文件改名 `index.db.bak-<ts>`，重建新库（缓存可丢弃），`degraded` 保留 false 但 `console.warn` |
 | `sessionQuery` 或 `sessionPersistence` 缺失（undefined） | 插件加载成功但不建索引：`ready=false`；search 返回 `E_NOT_READY`；Client 显示"索引初始化中…"；每 30 s 重试探测（启动后该服务可能晚到） |
 | 二次实例占用 DB | open 失败 → 内存降级 + warn（单写者假设，见 §4.1） |
@@ -404,7 +414,7 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 ## 11. 生命周期（Lifecycle）—— **契约**
 
-- `apply(ctx)`：`openDB → ensureSchema`（同步快速）；首次全量重建 **异步启动**（`void rebuildAll()`，`building=true`——不阻塞 apply 返回）；注册 3 个 JSON 方法；订阅事件；启动 reconcile timer。
+- `apply(ctx)`：`openDB → ensureSchema`（同步快速）；首次全量重建 **异步启动**（`void rebuildAll()`，`building=true`——不阻塞 apply 返回）；经 `@Remote`（ADR-8）暴露 3 个方法；订阅事件；启动 reconcile timer。
 - `inject: []`（依赖全部 `ctx.get` 可选获取；不用 `inject` 硬依赖，避免服务晚到时插件进 waiting）。
 - **清理（`ctx.effect` / ctx.on 自动卸载）**：事件订阅、`setInterval`、debounce 定时器、DB `close()`、内存索引释放。
 - Client：样式 `<style>` 标签、keydown 监听、`loadOlder` 轮询、TreeWalker `<mark>`、toast timer 全部随组件卸载/`ctx.effect` 清理。
@@ -415,7 +425,7 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 | 验收项 | 契约章节 | QA 用例（t5） |
 |--------|----------|----------------|
-| A1 全量 < 60 s | §8 | bench.mjs 建库计时（10 万条 < 8 s） |
+| A1 全量建库（端到端分钟级，受平台读取路径限制；写入侧 ≥16.7k 文档/s） | §8 | bench.mjs 写入侧计时（10 万条 < 8 s）；真实部署端到端抽样计时（109 会话/49,595 文档串行 288 s 基线） |
 | A2 查询 < 300 ms | §8/§5 | bench.mjs 查询计时 ×100 |
 | A3 增量只更变化部分 | §7/ADR-3 | 增量插入/重启补齐/孤儿删除用例 |
 | A4 全本地 | §10 | REVIEW 检查（无网络代码、无标题持久化） |
@@ -426,8 +436,10 @@ Host 经 `harness.handle(method, handler)` 注册（纯 JSON 往返），Client 
 
 ## 13. 风险与开放问题（Risks & Open Items）
 
-1. **`filterEvents` 的 surface 语义已验证到：形状 `{sessionId,seq,type,time,surface,text}` 与类型覆盖（user/assistant/tool）实测无误**；仍待确认同一 seq 是否可能返回多个 surface 版本：实现按 §4.2-2 处理（current 优先、其余保留）；t6 审查时以真实 dsh 输出核对。
-2. **`readFrom` 的 meta/事件形态未完全验证**：reconcile 补齐路径按 §7 实现；t6 核对（`listSessions`/`filterEvents`/`readTitleSnapshots` 形状已实测，`sessionPersistence.readFrom` 待实测）。
-3. **1M 规模外推**：10 万基准 × 线性外推；若 1M 处 FTS 插入退化（WAL 检查点），需批量 `PRAGMA wal_checkpoint` 或分片；t5 基准需给出外推表。
-4. **CJK 二元组的索引膨胀**：约为文本长度 2 倍 token 数（词+2×字），1M 消息估计索引体积可接受（< 1 GB）；t5 基准记录体积。
-5. **断点单字查询的 recall 噪声**：单字/二元组是 recall 冗余，精确闸门（§5.2 V）保证精度；无 UI 侧排序质量问题。
+1. ~~**`filterEvents` 的 surface 语义**~~：**已实测关闭**——形状 `{sessionId,seq,type,time,surface,text}`；surface 实测值 `current`/`shadowed`/`log-only`（dsh `foldSurface`），类型覆盖 user/assistant/tool；事件另带 `surfaceOp`（`append` 或 `{op:'replace',start,end}`+`sourceEventSeqs`），seq 从 0 连续。同一 seq 多 surface 版本：按 §4.2-2 以 `(sessionId,seq)` 幂等 + `current > log-only > shadowed` 优先；重建丢弃 shadowed（QA 测试契约硬断言）。
+2. ~~**`readFrom` 的 meta/事件形态**~~：**已实测关闭**——`readFrom(id,0)` 返回 `{meta（同 SessionHeader 形）, events:[{type,seq,time,data}]}`，**无 surface 字段**；增量追加自标 current + 压缩检查点重建策略成立（§7）。
+3. ~~**`type:'compaction'` 事件**~~：**已实测关闭**——dsh 0.1.1 未观察到该事件类型；压缩检查点即 `user/message` + `data.source={kind:'plugin',plugin:'compact'}`（+`surfaceOp` replace 佐证），按 §7 主判据处理。
+4. **建库端到端时间由平台读取路径主导（实测）**：109 会话/49,595 文档串行 filterEvents 288 s（≈172 文档/s）；已要求并行化 + 断点续建 + partial 响应（§8）；并行后的端到端实测值待本轮实现完成后补入。
+5. **1M 规模外推**：10 万基准 × 线性外推；若 1M 处 FTS 插入退化（WAL 检查点），需批量 `PRAGMA wal_checkpoint` 或分片；t5 基准需给出外推表。
+6. **CJK 二元组的索引膨胀**：约为文本长度 2 倍 token 数（词+2×字），1M 消息估计索引体积可接受（< 1 GB）；t5 基准记录体积。
+7. **断点单字查询的 recall 噪声**：单字/二元组是 recall 冗余，精确闸门（§5.2 V）保证精度；无 UI 侧排序质量问题。

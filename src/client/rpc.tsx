@@ -1,11 +1,14 @@
 /**
  * memory-search-plus — Client→Host RPC bridge.
  *
- * `host.call(method, args)` is injected by the harness as a global (the
- * same channel the plugin host half registered the `memory-search/*`
- * methods on). We declare it ambiently and resolve it defensively: a bare
- * global first, then `window.host`, so a renamed/absent bridge degrades to
- * a clear error instead of a ReferenceError.
+ * STATIC plugin path: the call goes through the @Remote Service namespace
+ * (`remote.memorySearch`), injected via Cordis exactly like ui-goal's
+ * `remote.goals`. The plugin declares `'remote'` + `'remote.memorySearch'`
+ * in its inject list; `ctx.remote.memorySearch` is the typed Remote face
+ * with `search`/`status`/`reindex` methods resolving our contract payloads
+ * (`{ok, …}` / `{ok:false, error:{code,message}}` — normalization below is
+ * unchanged). The old dynamic-plugin global host bridge is intentionally NOT
+ * used in production code.
  */
 
 /** One search hit as returned by `memory-search/search`. */
@@ -17,10 +20,18 @@ export interface SearchHit {
   readonly role: string
   /** Event time in epoch milliseconds (normalized). */
   readonly time: number
+  /**
+   * Precise anchor for message-level jump, or '' when the event is indexed
+   * for text search but not locatable (todo/write, turn/end, …) — such hits
+   * are displayed but never jump.
+   */
   readonly anchorKey: string
   readonly text: string
+  /** Host-provided display window of `text` (optional; rendering derives its
+   * own window from text+spans — contract: spans are offsets INTO text). */
   readonly snippet: string
-  /** Highlight ranges as [start, end) character offsets INTO `text`. */
+  /** Highlight ranges as [start, end) character offsets INTO `text`,
+   * already merged; matchCount equals this array's length. */
   readonly spans: readonly (readonly [number, number])[]
   readonly matchCount: number
 }
@@ -28,32 +39,44 @@ export interface SearchHit {
 export interface SearchResult {
   readonly hits: SearchHit[]
   readonly error: string | null
+  /** Contract error code (e.g. 'E_NOT_READY') when the host returned one. */
+  readonly errorCode: string | null
+  /** Whether the host capped the result set (truncated list). */
+  readonly truncated: boolean
 }
 
 export interface IndexStatus {
-  readonly phase: 'ready' | 'indexing' | 'error' | 'unknown'
+  readonly phase: 'ready' | 'indexing' | 'degraded' | 'error' | 'unknown'
   readonly message: string | null
   readonly indexedSessions: number | null
   readonly indexedMessages: number | null
 }
 
-export interface HostBridge {
-  call(method: string, args?: unknown): Promise<unknown>
+/**
+ * The generated Remote namespace face for this plugin's host half
+ * (injected as `ctx.remote.memorySearch`). Methods resolve the contract
+ * payloads directly; errors surface as `{ok:false, error:{code,message}}`.
+ * Structurally typed locally — the client must not depend on the host
+ * package's own type module.
+ */
+export interface RemoteMemorySearch {
+  search(args: { query: string; limit?: number }): Promise<unknown>
+  status(): Promise<unknown>
+  reindex(): Promise<unknown>
 }
 
-declare const host: HostBridge | undefined
+export type RemoteMethod = 'search' | 'status' | 'reindex'
 
-/** Resolve the harness-injected host bridge, or null when absent. */
-export function hostBridge(): HostBridge | null {
-  if (typeof host !== 'undefined' && host != null) return host as HostBridge
-  const windowHost = (window as unknown as { host?: HostBridge }).host
-  return windowHost ?? null
-}
-
-export async function callHost<T>(method: string, args?: unknown): Promise<T> {
-  const bridge = hostBridge()
-  if (bridge === null) throw new Error('host bridge unavailable')
-  return (await bridge.call(method, args)) as T
+/** Dispatch one RPC call through the injected Remote face. */
+export async function callRemote(remote: RemoteMemorySearch, method: RemoteMethod, args?: unknown): Promise<unknown> {
+  switch (method) {
+    case 'search':
+      return remote.search(args as { query: string; limit?: number })
+    case 'status':
+      return remote.status()
+    case 'reindex':
+      return remote.reindex()
+  }
 }
 
 /** Normalize an epoch value that may arrive as seconds, ms, or an ISO string. */
@@ -68,6 +91,21 @@ function toEpoch(value: unknown): number {
 
 function asString(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value : fallback
+}
+
+/** Contract error envelope: `{ ok: false, error: { code: 'E_*', message } }` —
+ * the `error` member may alternatively arrive as a plain string defensively. */
+function errorOf(record: { error?: unknown; message?: unknown }): { code: string; message: string } {
+  const error = record.error
+  if (error !== null && typeof error === 'object') {
+    const box = error as { code?: unknown; message?: unknown }
+    return {
+      code: asString(box.code, 'E_INTERNAL'),
+      message: asString(box.message, asString(record.message, 'RPC failed')),
+    }
+  }
+  const message = asString(error, asString(record.message, 'RPC failed'))
+  return { code: message.startsWith('E_') ? message : 'E_INTERNAL', message }
 }
 
 function toSpans(value: unknown): readonly (readonly [number, number])[] {
@@ -85,12 +123,12 @@ function toSpans(value: unknown): readonly (readonly [number, number])[] {
 /** Normalize an arbitrary `memory-search/search` payload into a SearchResult. */
 export function normalizeSearch(payload: unknown): SearchResult {
   if (payload === null || typeof payload !== 'object') {
-    return { hits: [], error: 'search returned no payload' }
+    return { hits: [], error: 'search returned no payload', errorCode: 'E_INTERNAL', truncated: false }
   }
-  const record = payload as { ok?: unknown; hits?: unknown; error?: unknown; message?: unknown }
+  const record = payload as { ok?: unknown; hits?: unknown; error?: unknown; message?: unknown; truncated?: unknown }
   if (record.ok === false) {
-    const message = asString(record.error, asString(record.message, 'search failed'))
-    return { hits: [], error: message }
+    const failure = errorOf(record)
+    return { hits: [], error: failure.message, errorCode: failure.code, truncated: false }
   }
   const raw = Array.isArray(record.hits) ? record.hits : []
   const hits: SearchHit[] = []
@@ -98,8 +136,11 @@ export function normalizeSearch(payload: unknown): SearchResult {
     if (item === null || typeof item !== 'object') continue
     const h = item as Record<string, unknown>
     const sessionId = asString(h.sessionId, '')
+    // `anchorKey` may be null/absent per contract: the event is indexed for
+    // text search but is not precisely locatable — keep the hit (displayed,
+    // never jumpable), normalized to ''.
     const anchorKey = asString(h.anchorKey, '')
-    if (sessionId === '' || anchorKey === '') continue
+    if (sessionId === '') continue
     const text = asString(h.text, '')
     hits.push({
       sessionId,
@@ -115,30 +156,73 @@ export function normalizeSearch(payload: unknown): SearchResult {
       matchCount: typeof h.matchCount === 'number' ? h.matchCount : 1,
     })
   }
-  return { hits, error: null }
+  return { hits, error: null, errorCode: null, truncated: record.truncated === true }
 }
 
-/** Normalize a `memory-search/status` payload into an IndexStatus. */
+/** Normalize a `memory-search/status` payload into an IndexStatus.
+ *
+ * Contract §6.2 shape is resolved first:
+ *   { ok, ready: boolean, indexedSessions: number, indexedDocs: number,
+ *     building: boolean, degraded: boolean }
+ *   - ok === false                  → 'error'
+ *   - degraded === true             → 'degraded' (in-memory fallback, !ready)
+ *   - ready && building             → 'indexing'
+ *   - ready && !building            → 'ready'
+ *   - !ready (no degraded flag)     → 'error'
+ * The alternate `{ ok, phase|status, error|message }` spelling is kept as a
+ * defensive fallback only (counts: indexedDocs → indexedMessages, with the
+ * legacy `indexedMessages`/`messages` spellings as tertiary).
+ */
 export function normalizeStatus(payload: unknown): IndexStatus {
   if (payload === null || typeof payload !== 'object') return { phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null }
-  const record = payload as { ok?: unknown; phase?: unknown; status?: unknown; message?: unknown; error?: unknown; sessions?: unknown; messages?: unknown; indexedSessions?: unknown; indexedMessages?: unknown }
+  const record = payload as {
+    ok?: unknown; phase?: unknown; status?: unknown; message?: unknown; error?: unknown;
+    ready?: unknown; building?: unknown; degraded?: unknown;
+    sessions?: unknown; messages?: unknown;
+    indexedSessions?: unknown; indexedMessages?: unknown; indexedDocs?: unknown;
+  }
   if (record.ok === false) {
+    const failure = errorOf(record)
     return {
       phase: 'error',
-      message: asString(record.error, asString(record.message, 'status unavailable')),
+      message: failure.message,
       indexedSessions: null,
       indexedMessages: null,
     }
   }
-  const rawPhase = asString(record.phase, asString(record.status, 'unknown')).toLowerCase()
-  const phase = rawPhase === 'ready' || rawPhase === 'indexing' || rawPhase === 'error' ? rawPhase : 'unknown'
+  // Contract-first boolean mapping; alternate shape only when the contract
+  // keys are absent entirely.
+  const hasContractFlags =
+    typeof record.ready === 'boolean' ||
+    typeof record.building === 'boolean' ||
+    typeof record.degraded === 'boolean'
+  let phase: IndexStatus['phase']
+  if (record.degraded === true) {
+    phase = 'degraded'
+  } else if (record.building === true) {
+    phase = 'indexing'
+  } else if (record.ready === true) {
+    phase = 'ready'
+  } else if (record.ready === false) {
+    // §6.2/§9: ready=false without degraded = services missing / not yet
+    // ready — the client shows the "index initializing…" state.
+    phase = 'indexing'
+  } else if (hasContractFlags) {
+    phase = 'unknown'
+  } else {
+    const rawPhase = asString(record.phase, asString(record.status, '')).toLowerCase()
+    phase = rawPhase === 'ready' || rawPhase === 'indexing' || rawPhase === 'error' || rawPhase === 'degraded'
+      ? rawPhase
+      : 'unknown'
+  }
   const sessions = typeof record.indexedSessions === 'number' ? record.indexedSessions
     : typeof record.sessions === 'number' ? record.sessions : null
-  const messages = typeof record.indexedMessages === 'number' ? record.indexedMessages
-    : typeof record.messages === 'number' ? record.messages : null
+  const messages = typeof record.indexedDocs === 'number' ? record.indexedDocs
+    : typeof record.indexedMessages === 'number' ? record.indexedMessages
+      : typeof record.messages === 'number' ? record.messages : null
   return {
     phase,
-    message: record.ok === false ? asString(record.error, null) : asString(record.message, null),
+    message: typeof record.error === 'string' ? record.error : typeof record.message === 'string' ? record.message : null,
     indexedSessions: sessions,
     indexedMessages: messages,
   }

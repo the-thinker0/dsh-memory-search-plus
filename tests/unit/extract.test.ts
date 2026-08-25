@@ -1,0 +1,98 @@
+/**
+ * extract 单元测试（契约见 tests/README.md「QA 测试契约」）。
+ *
+ * expectedText 的 ground truth：直接调用 dsh 真实实现
+ * `@deepseek-ai/dsh-session-query` 的 extractSessionEventText 生成
+ * （见 /tmp/gen-fixtures.mjs），保证与 dsh 语义完全一致：
+ *  - user/message → contentText(data.content)
+ *  - assistant/message → contentText(data.message.content)
+ *  - tool/call → joinText([data.name, data.arguments])
+ *  - tool/result → joinText([contentText(message.content), error.name, error.code])
+ *  - todo/write → joinText(todos.flatMap(t => [t.status, t.content]))
+ *  - turn/end → turnEndText(reason)：error→joinText(["error",msg]) / aborted /
+ *    max-tokens / interrupted / completed→""
+ *  - 其余类型（step/start、assistant/chunk、session/title、request/header、
+ *    compaction、未知类型）→ ""
+ *  - 空文本/纯空白 → ""（跳过索引）
+ */
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { loadModule, notLoaded, hasExport } from '../helpers/load-module';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const cases: Array<{ name: string; event: any; expectedText: string; expectedAnchorKey: string | null }> = JSON.parse(
+  readFileSync(join(here, '..', 'fixtures', 'event-cases.json'), 'utf8'),
+);
+
+const loaded = await loadModule(join(here, '..', '..', 'src', 'extract.ts'));
+
+// 模块缺失 → 显式失败（不静默）：test-first 契约信号，实现落地后必须转绿
+describe.skipIf(!notLoaded(loaded))('extract 模块缺失：违反 QA 测试契约', () => {
+  it('模块必须可加载', () => {
+    throw new Error('src/extract.ts 未实现或不可加载（见 tests/README.md 契约）');
+  });
+});
+
+describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
+  it('导出 extractSessionEventText', () => {
+    expect(typeof loaded.mod!.extractSessionEventText).toBe('function');
+  });
+
+  describe('与 dsh extractSessionEventText 语义逐例一致', () => {
+    for (const c of cases) {
+      it(`${c.name} → ${JSON.stringify(c.expectedText)}`, () => {
+        const fn = loaded.mod!.extractSessionEventText as (e: any) => string;
+        expect(fn(c.event)).toBe(c.expectedText);
+      });
+    }
+  });
+
+  it('空文本与纯空白返回 ""（joinText trim+filter 语义）', () => {
+    const fn = loaded.mod!.extractSessionEventText as (e: any) => string;
+    expect(fn({ type: 'user/message', seq: 0, time: 1, data: { content: [{ type: 'text', text: '   ' }] } })).toBe('');
+    expect(
+      fn({ type: 'assistant/message', seq: 0, time: 1, data: { message: { content: [{ type: 'text', text: '\n\t ' }] } } }),
+    ).toBe('');
+  });
+
+  it('多块 join 用换行分隔且块内文本 trim', () => {
+    const fn = loaded.mod!.extractSessionEventText as (e: any) => string;
+    const text = fn({
+      type: 'assistant/message', seq: 0, time: 1,
+      data: { message: { content: [{ type: 'text', text: ' A ' }, { type: 'text', text: 'B' }, { type: 'text', text: '' }] } },
+    });
+    expect(text).toBe('A\nB');
+  });
+
+  const hasContent = hasExport(loaded, 'contentText');
+  const hasJoin = hasExport(loaded, 'joinText');
+  describe.skipIf(!hasContent && !hasJoin)('辅助函数（导出时）', () => {
+    it.skipIf(hasContent)('contentText 必须导出', () => {
+      throw new Error('extract.ts 未导出 contentText（见 tests/README.md 契约）');
+    });
+    it.skipIf(hasJoin)('joinText 必须导出', () => {
+      throw new Error('extract.ts 未导出 joinText（见 tests/README.md 契约）');
+    });
+    it.skipIf(!hasContent)('contentText：reasoning 块跳过、tool-call 展开 name+arguments、嵌套 tool-result 递归', () => {
+      const fn = loaded.mod!.contentText as (c: any[]) => string;
+      expect(fn([
+        { type: 'reasoning', text: '思考' },
+        { type: 'text', text: '结果' },
+      ])).toBe('结果');
+      expect(fn([{ type: 'tool-call', id: 't', name: 'ls', arguments: '{"p":"."}' }])).toBe('ls\n{"p":"."}');
+      expect(fn([{
+        type: 'tool-result', toolCallId: 't', isError: false,
+        content: [{ type: 'text', text: 'A' }, { type: 'tool-result', toolCallId: 't', content: [{ type: 'text', text: 'B' }] }],
+      }])).toBe('A\nB');
+      expect(fn([{ type: 'unknown-block' }])).toBe('');
+    });
+    it.skipIf(!hasJoin)('joinText：trim → 过滤空 → 换行 join', () => {
+      const fn = loaded.mod!.joinText as (p: string[]) => string;
+      expect(fn([' a ', '', 'b', '  ', ' c '])).toBe('a\nb\nc');
+      expect(fn([])).toBe('');
+      expect(fn(['', '   '])).toBe('');
+    });
+  });
+});

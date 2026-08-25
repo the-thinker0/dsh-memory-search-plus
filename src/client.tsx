@@ -1,0 +1,173 @@
+/**
+ * dsh-memory-search-plus — web client half.
+ *
+ * Local, cross-session full-text search over chat history:
+ *  - `sidebar.footer.action` (order 0): the "查找聊天记录" search pill; it
+ *    physically relocates under the workspace region when the sidebar is
+ *    wide (see pill.tsx for the mechanism).
+ *  - `shell.overlay`: the ChatGPT/VSCode-style search panel — powered by
+ *    the host RPC methods `memory-search/search` / `memory-search/status`,
+ *    registered with id `memory-search-overlay`; closed by default.
+ *  - `settings.section`: index status + reindex action.
+ *
+ * Global shortcut: Ctrl/Cmd+Shift+F toggles the panel (installed through
+ * ctx.effect so the plugin fiber owns it).
+ *
+ * The bundle is built by the packager into `lib/client.js` wrapped in
+ * `window.__ModuleLoader__.load({ id, factory })`.
+ */
+
+declare const module: { exports: Record<string, unknown> }
+declare const exports: Record<string, unknown>
+
+import { ensureStyles } from './styles.ts'
+import { SearchPill } from './client/pill.tsx'
+import { SearchPanel } from './client/panel.tsx'
+import { SearchSettings } from './client/settings.tsx'
+import { closeOverlay, getOverlaySnapshot, toggleOverlay } from './client/store.tsx'
+
+const NS = 'memorySearch'
+
+const zh = {
+  'pill.label': '查找聊天记录',
+  'pill.fullSearch': '全文搜索聊天内容（跨会话）',
+  'panel.title': '搜索聊天记录',
+  'panel.placeholder': '搜索会话内容…',
+  'panel.searching': '搜索中…（阶段1/2）',
+  'panel.notFound': '未找到匹配',
+  'panel.error': '搜索失败',
+  'panel.count': '{n} 条结果',
+  'panel.truncated': '结果已截断',
+  'panel.matches': '{n} 处匹配',
+  'panel.hint': '输入关键词开始搜索',
+  'panel.indexing': '索引初始化中…',
+  'panel.degraded': '索引降级中（内存模式，仅索引已加载会话）',
+  'panel.indexError': '索引不可用',
+  'panel.filter': '按角色筛选',
+  'panel.close': '关闭',
+  'role.all': '全部',
+  'role.user': '用户',
+  'role.assistant': '助手',
+  'role.tool': '工具',
+  'role.other': '其他',
+  'session.untitled': '未命名会话',
+  'toast.anchorMissing': '目标消息已被压缩替换，已定位到会话',
+  'panel.notLocatable': '该消息不支持精准定位',
+  'toast.sessionUnavailable': '目标会话不可用',
+  'settings.title': '聊天记录搜索',
+  'settings.hint': '本地 SQLite FTS5 全量索引：跨会话全文搜索聊天记录，支持中英文分词、精准消息定位。数据仅保存在本地。',
+  'settings.statusReady': '已索引 {sessions} 个会话 · {messages} 条消息',
+  'settings.statusSessions': '已索引 {sessions} 个会话',
+  'settings.statusReadyNa': '索引就绪',
+  'settings.statusFailed': '状态获取失败',
+  'settings.loading': '读取索引状态…',
+  'settings.rebuild': '重建索引',
+  'settings.rebuilding': '重建中…',
+  'settings.rebuilt': '索引重建完成',
+  'settings.rebuildFailed': '索引重建失败',
+  'settings.reindexRunning': '索引重建已在进行中',
+} as const
+
+const en = {
+  'pill.label': 'Search chat history',
+  'pill.fullSearch': 'full-text search across all sessions',
+  'panel.title': 'Search chat history',
+  'panel.placeholder': 'Search session content…',
+  'panel.searching': 'Searching… (phase 1/2)',
+  'panel.notFound': 'No matches found',
+  'panel.error': 'Search failed',
+  'panel.count': '{n} results',
+  'panel.truncated': 'truncated',
+  'panel.matches': '{n} matches',
+  'panel.hint': 'Type to search',
+  'panel.indexing': 'Index initializing…',
+  'panel.degraded': 'Index degraded (in-memory mode, loaded sessions only)',
+  'panel.indexError': 'Index unavailable',
+  'panel.filter': 'Filter by role',
+  'panel.close': 'Close',
+  'role.all': 'All',
+  'role.user': 'User',
+  'role.assistant': 'Assistant',
+  'role.tool': 'Tool',
+  'role.other': 'Other',
+  'session.untitled': 'Untitled session',
+  'toast.anchorMissing': 'The target message was compacted away; the session was opened instead',
+  'panel.notLocatable': 'This message cannot be located precisely',
+  'toast.sessionUnavailable': 'The target session is unavailable',
+  'settings.title': 'Chat History Search',
+  'settings.hint': 'Local SQLite FTS5 full index: search chat history across sessions with CJK/English tokenization and precise message location. Data stays on this machine.',
+  'settings.statusReady': '{sessions} sessions · {messages} messages indexed',
+  'settings.statusSessions': '{sessions} sessions indexed',
+  'settings.statusReadyNa': 'Index ready',
+  'settings.statusFailed': 'Status unavailable',
+  'settings.loading': 'Reading index status…',
+  'settings.rebuild': 'Rebuild index',
+  'settings.rebuilding': 'Rebuilding…',
+  'settings.rebuilt': 'Index rebuilt',
+  'settings.rebuildFailed': 'Index rebuild failed',
+  'settings.reindexRunning': 'A rebuild is already running',
+} as const
+
+/**
+ * Required Client services (ui-goal-style Remote injection): slot registry,
+ * session face, locale, plus the Generated Remote namespace mount and this
+ * plugin's own `memorySearch` Remote face (static RPC channel; the client
+ * never touches the dynamic-plugin global host bridge).
+ */
+export const inject = ['slots', 'sessions', 'locale', 'remote', 'remote.memorySearch']
+
+export function apply(ctx: any): void {
+  ctx.effect(() => ensureStyles(), 'memory-search: styles')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'memory-search: locale')
+  const t = ctx.locale.bind(NS)
+
+  // Global shortcut: Ctrl/Cmd+Shift+F toggles the panel; Escape closes it.
+  ctx.effect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && (event.key === 'F' || event.key === 'f')) {
+        event.preventDefault()
+        toggleOverlay()
+        return
+      }
+      if (event.key === 'Escape' && getOverlaySnapshot().open) {
+        closeOverlay()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, 'memory-search: shortcuts')
+
+  // Sidebar entrance pill (footer action; relocates under the workspace list).
+  ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+    name: 'sidebar.footer.action',
+    id: 'memory-search-search',
+    order: 0,
+    locale: NS,
+  }, SearchPill))
+
+  // Floating search panel (closed by default; renders null while closed).
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay',
+    id: 'memory-search-overlay',
+    order: 100,
+    locale: NS,
+    inject: () => ({
+      openSession: (sessionId: string) => ctx.sessions.open(sessionId),
+      bindingSession: (sessionId: string) => ctx.sessions.binding(sessionId)?.session,
+      remote: ctx.remote.memorySearch,
+    }),
+  }, SearchPanel))
+
+  // Settings page: index status + rebuild.
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section',
+    id: 'memory-search-settings',
+    order: 80,
+    label: () => t('settings.title'),
+    locale: NS,
+    inject: () => ({ remote: ctx.remote.memorySearch }),
+  }, SearchSettings))
+}
+
+exports.apply = apply
+exports.inject = inject
