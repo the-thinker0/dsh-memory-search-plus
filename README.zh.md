@@ -71,6 +71,8 @@ pnpm run check   # typecheck + build（tsdown）+ pack 预检
 
 结构：本包是 Cordis Service 插件。`src/index.ts` 为 Host 半边（SQLite FTS5 索引器 + 二段式搜索 API，经 `lib/index.js` 导出 `{ name, inject, apply }`）；`src/client/` 为 Web 半边（侧栏按钮 + 结果面板，产物 `lib/client.js` 以 `window.__ModuleLoader__.load(...)` 包装）。
 
+**宿主 API 契约**（模块接口 `tokenize`、`extractSessionEventText`、`anchorKeyFor`、`SearchIndex`、`computeSpans`/`buildSnippet`、RPC 返回形状与降级保证）以可执行验收契约的形式记录在 [tests/README.md](tests/README.md)（见其「QA 测试契约」一节）。单元测试位于 `tests/`；可复现基准脚本为 `scripts/bench.mjs`（`--impl lib/index.js` 测真实实现）。
+
 ## 隐私
 
 一切都在本地：会话事件从你的本地 DSH 存储读取、写入本地 SQLite 索引；插件不发起网络调用、无分析、无遥测、不使用外部 CDN 资源。唯一持久化的是本地 `memory-search/index.db`。
