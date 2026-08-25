@@ -92,3 +92,10 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 - 已清理冒烟脚本；profile 已移除插件还原。
 
 **当前 tsc 门状态**：src/indexer.ts 出现进行中的 TS2739（249/353 行，SearchIndex 接口新增 sessionState/markSessionDirty/clearSessionDirty/listSessionIds 后 indexer 未同步实现——session_state 持久化改造进行中）。此属 host-eng/qa 在途代码，**待其完成后我重跑 check 并重建 lib/**；本日志 §8 之前的状态均为最新绿色产物。
+
+## 9. session_state 改造落地后的第五次验证（2026-08-25）
+
+- host-eng/qa 修复后：`pnpm run check` 全绿（tsc host/client 0 错）；lib/index.js 36.95 kB（含 session_state 持久化 + title 升级路径——新导出 applyTitleObservations / reindexConcurrency / upgradeTitlesWith），lib/client.js 57.79 kB + map；pack dry-run 通过。
+- 运行时冒烟（bare Context + DSH_HOME=/tmp，进程末 process.exit(0) 规避后台对账事件循环）：服务注册 ✓、typertRemote 绑定 'memorySearch' ✓、remoteMethods=search,status,reindex ✓、三方法可调用 ✓、status()={ok:true,ready:false…} ✓、search()={ok:false,E_NOT_READY} ✓、reindex()={ok:true,started:true} ✓。
+- 安装冒烟 round-trip：add → 7 包并列出 dsh-memory-search-plus → remove → 6 包还原，无报错。
+- 本状态为当前最新绿色产物（lib/ 已随 §9 提交）。
