@@ -59,3 +59,13 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 - `pnpm run check` 重跑全绿（tsc host/client 0 错；lib/index.js 28.31 kB / lib/client.js 57.78 kB + map；pack dry-run 通过）。
 - 安装冒烟重跑：`dsh plugin --profile web add file:...` 无报错，profile 内 `@deepseek-ai/dsh-typert-protocol@0.1.1-rc.2` 安装成功；从 profile 目录 `import('@deepseek-ai/dsh-typert-protocol')` 解析成功，导出含 `Remote / RemoteScope / TypertRemoteService / bindTypertRemote` 等（@Remote Service 面）；随后 remove 还原 profile（6 包 / 8 bundle，无残留）。
 - 当前产物中 `lib/index.js`/`lib/client.js` 尚无 dsh-typert-protocol 引用（src 侧 @Remote 修正尚未落地该 import）；待 src 侧修正落地后需再跑一次构建验证（预期 host 产物新增一条外置 import，tsdown 默认不打包 dependencies —— 与 landmarks zod 同模式，运行时由插件安装目录解析）。
+
+## 7. @Remote 修正落地后的第三次验证（2026-08-25）
+
+- host-eng 的 @Remote 修正已落地：`src/index.ts` import `{ Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'`；`class MemorySearchRemoteService extends TypertRemoteService`（`super(ctx, 'memorySearch')`，wire 命名空间默认 = serviceKey）；`apply()` 直接 `new MemorySearchRemoteService(ctx)`（Service 构造即完成 fiber-scope 注册，卸载自动移除；此前 `ctx.effect(() => new S(ctx))` 写法触发 TS2769——effect 要求返回 disposer 函数，实例不是）。
+- `pnpm run check` 全绿（tsc host/client 均 0 错）：lib/index.js 28.52 kB，lib/client.js 57.79 kB + map，pack dry-run 通过。
+- `lib/index.js` 首行新增外置 import：`import { Remote, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";` ✓（与 §6 预期一致，tsdown 默认不打包 dependencies）。
+- `lib/client.js`：`window.host`/`host.call` 引用 **0**（含注释）；`remote.memorySearch` 引用 3 处（inject 数组 + 两处槽位 props）；ModuleLoader 包装完好。
+- node 动态导入 lib/index.js 成功：name='memory-search'，exports = apply/createSearchIndex/inject/name。
+- 注意：`lib/` 已按当前 src 重建并随本日志提交（产物随 fix 流更新，最终 t14 之前需再同步一次）。
+- 候选遗留（t13 决策）：host `inject: []`（架构定案：可选服务 ctx.get）；`@Remote` 装饰器经 applyRemoteMark 手动应用（tsdown/rolldown 不转换 TS 装饰器——宿主产物无裸 @Remote 语法，Node 可解析），此为 host-eng 定案，非打包问题。
