@@ -69,3 +69,26 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
 - node 动态导入 lib/index.js 成功：name='memory-search'，exports = apply/createSearchIndex/inject/name。
 - 注意：`lib/` 已按当前 src 重建并随本日志提交（产物随 fix 流更新，最终 t14 之前需再同步一次）。
 - 候选遗留（t13 决策）：host `inject: []`（架构定案：可选服务 ctx.get）；`@Remote` 装饰器经 applyRemoteMark 手动应用（tsdown/rolldown 不转换 TS 装饰器——宿主产物无裸 @Remote 语法，Node 可解析），此为 host-eng 定案，非打包问题。
+
+## 8. 关键修正：@deepseek-ai/dsh-typert-protocol 从 dependencies 改为 optional peer（第四次验证，2026-08-25）
+
+**背景（QA 提示的 Remote 可达性风险被证实）**：gateway（dsh-api-gateway）通过 `remoteMethods(service)` 发现 @Remote 方法，而该实现只读 `@deepseek-ai/dsh-typert-protocol` **模块私有 WeakMap**（`markers`，keyed by 类原型）。因此「插件与 gateway 必须绑定同一物理模块实例」，否则 markers 不可见 → SRC 发现为空 → `remote.memorySearch.*` 报 invocation-unavailable。
+
+**双锚点解析机制**（dsh-app-boot profile 文档，lib/index.js:287-306）：bundle 先按 dsh 安装解析、再按 profile 目录解析；`$DSH_HOME/profiles/node_modules` 是「每个 in-box 包一个符号链接」的共享回退目录（其中 `@deepseek-ai/dsh-typert-protocol` → dsh 安装内的同一物理副本）。
+
+实验 A（dependencies 布局）：profile 内安装了自己的副本，plugin 的 import 解析到 `~/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-typert-protocol`（store 副本）→ **与 gateway 双副本，markers 隔离** ✗。
+实验 B（optional peer 布局）：profile 不再安装副本（解析回退到 `~/.dsh/profiles/node_modules/...` 符号链接）→ plugin import 解析到 **gated 同一模块**（`.../dsh/node_modules/@deepseek-ai/dsh-typert-protocol`）✓。
+
+**因此本次变更**：package.json `dependencies` 移除 `@deepseek-ai/dsh-typert-protocol`，改为 `peerDependencies`（`^0.1.1-rc.2`）+ `peerDependenciesMeta.optional: true` + `devDependencies` 精确 `0.1.1-rc.2`（供 tsc/本地开发）。注意：**打包进产物反而更糟**——bundle 内自成一份模块，自有私有 WeakMap，同样与 gateway 副本隔离；external + peer（宿主单例）才是唯一正确布局。（zod 仍为 dependencies：非身份敏感模块，与 landmarks 同模式。）
+
+**运行时可达性冒烟**（bare Cordis Context + DSH_HOME=/tmp/msp-smoke，对当前 lib/ 产物）：
+- [3] `ctx.get('memorySearch')` → MemorySearchRemoteService ✓（Service 构造即注册）
+- [4] `typertRemote` 绑定：serviceKey/namespace 均为 `memorySearch` ✓（service 引用经 proxy 包装，gateway 用 originalOf 解包，符合其验证逻辑）
+- [5] `remoteMethods(service)`：`search,status,reindex` ✓（applyRemoteMark 手动装饰器协议生效，mark 落到类原型表）
+- [6] search/status/reindex 均可调用 ✓
+- [7] `status()` → `{ok:true, ready:false, indexedSessions:0, indexedDocs:0, building:false, degraded:false}`（无 dsh 服务时的降级形状）✓
+- [8] `search({query:'中文'})` → `{ok:false, error:{code:'E_NOT_READY', message:'会话查询服务不可用'}, hits:[], truncated:false, partial:false}` ✓（Remote 方法调用链端到端可用，错误契约形状正确）
+- `reindex()` → `{ok:true, started:true}` 并后台 `rebuildAll()`（裸 ctx 下后台对账循环持活事件循环——冒烟脚本需强制退出，属冒烟环境产物，非产品缺陷；真实环境由 sessionQuery/sessionPersistence 就绪判断）
+- 已清理冒烟脚本；profile 已移除插件还原。
+
+**当前 tsc 门状态**：src/indexer.ts 出现进行中的 TS2739（249/353 行，SearchIndex 接口新增 sessionState/markSessionDirty/clearSessionDirty/listSessionIds 后 indexer 未同步实现——session_state 持久化改造进行中）。此属 host-eng/qa 在途代码，**待其完成后我重跑 check 并重建 lib/**；本日志 §8 之前的状态均为最新绿色产物。
