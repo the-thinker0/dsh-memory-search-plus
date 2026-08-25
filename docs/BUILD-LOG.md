@@ -108,3 +108,10 @@ dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
   - roleOf 回退：`return "other"` 存在（role 枚举含 other 分支）✓
   - 性能 JS 排序：`.sort((` 出现 3 次（结果排序路径）✓
 - 状态：构建链 PASS，产物就绪，t14 终验可开始。
+
+## 11. 性能直测后的最终重建（2026-08-25 · captain 指令）
+
+- 仓库验证：tsc host ✅；vitest **165 通过 / 12 跳过 / 0 失败**（QA 背书）。
+- 性能直测（QA/captain 实测 `node scripts/bench.mjs --impl lib/index.js`）：建库 **3.70 s / 10 万事件**；查询 **p95 3.7 ms**；1M 外推 **≈37 s 建库 / 36.5 ms 查询**——全部达标（目标 <60 s / <300 ms）。此前 §2 识别的中文宽词风险已解决（ORDER BY 移除 + JS 排序 + 查询侧裁剪后实测 p95 降至 3.7 ms）。
+- `pnpm run check` 全绿：tsc host/client 0 错；lib/index.js **43.00 kB**（gzip 13.32）、lib/client.js 58.18 kB（gzip 15.53）+ map；pack --dry-run 通过。
+- 状态：本提交为上线终版产物（§10 的 ORDER BY/role/sort 核验项继续成立）；`--impl lib/index.js` 复测背书由 qa 即刻执行以完成 t14 终验。
