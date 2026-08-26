@@ -30,10 +30,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createSearchIndex, upsertRecordsCooperatively } from './indexer.ts'
 import {
+  copyIndexDatabase,
   defaultIndexDbPath,
   ensureIndexDbDirectory,
+  indexDatabaseFileExists,
   normalizeUserDbPath,
+  removeIndexDatabaseFiles,
   resolveIndexDbPath,
+  sameIndexPath,
   writePersistedDbPath,
 } from './db-path.ts'
 import { boundIndexText } from './index-text.ts'
@@ -1181,7 +1185,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
         return { ok: false, error: { code: 'E_INVALID', message: normalized.error } }
       }
       if (normalized.path === this.dbPath) {
-        return { ok: true, dbPath: this.dbPath, started: false, unchanged: true }
+        return { ok: true, dbPath: this.dbPath, started: false, unchanged: true, moved: false }
       }
       const prepared = ensureIndexDbDirectory(normalized.path)
       if (!prepared.ok) {
@@ -1189,9 +1193,79 @@ class MemorySearchRemoteService extends TypertRemoteService {
       }
       const previousPath = this.dbPath
       const previousIndex = this.index
+      const wasDegraded = previousIndex.degraded
+      let previousDocs = 0
+      let previousSessions = 0
+      try {
+        const previousStatus = previousIndex.status()
+        previousDocs = previousStatus.indexedDocs
+        previousSessions = previousStatus.indexedSessions
+      } catch {
+        /* closed or degraded: treat as empty for the live-file check */
+      }
+      if (this.flushTimer !== null) {
+        clearTimeout(this.flushTimer)
+        this.flushTimer = null
+      }
+      this.pendingEvents.clear()
+      try {
+        previousIndex.optimize()
+      } catch {
+        /* checkpoint is best-effort before the file is copied */
+      }
+      try {
+        previousIndex.close()
+      } catch {
+        /* 已关闭 */
+      }
+
+      const copied = copyIndexDatabase(previousPath, normalized.path)
+      if (!copied.ok) {
+        this.index = createSearchIndex({ dbPath: previousPath })
+        this.started = false
+        this.starting = false
+        this.runBackground('startup after failed db copy', () => this.startup())
+        return { ok: false, error: { code: 'E_IO', message: `无法复制索引: ${copied.error}` } }
+      }
+
+      const next = createSearchIndex({ dbPath: normalized.path })
+      const nextStatus = next.status()
+      const destMissing = !wasDegraded && previousDocs > 0 && !next.degraded
+        ? nextStatus.indexedDocs !== previousDocs || nextStatus.indexedSessions !== previousSessions
+        : false
+      if ((next.degraded && !wasDegraded) || destMissing) {
+        try {
+          next.close()
+        } catch {
+          /* ignore */
+        }
+        this.index = createSearchIndex({ dbPath: previousPath })
+        this.started = false
+        this.starting = false
+        this.runBackground('startup after failed db move', () => this.startup())
+        return {
+          ok: false,
+          error: {
+            code: 'E_IO',
+            message: destMissing
+              ? '新路径的索引文件无法使用（文档数不一致），已保持原位置'
+              : '无法在该路径打开索引，已保持原位置',
+          },
+        }
+      }
+
       try {
         writePersistedDbPath(normalized.path)
       } catch (error) {
+        try {
+          next.close()
+        } catch {
+          /* ignore */
+        }
+        this.index = createSearchIndex({ dbPath: previousPath })
+        this.started = false
+        this.starting = false
+        this.runBackground('startup after failed db persist', () => this.startup())
         return {
           ok: false,
           error: {
@@ -1200,36 +1274,41 @@ class MemorySearchRemoteService extends TypertRemoteService {
           },
         }
       }
-      const next = createSearchIndex({ dbPath: normalized.path })
-      if (next.degraded && !previousIndex.degraded) {
+
+      if (!sameIndexPath(resolveIndexDbPath(), normalized.path)
+        || (!wasDegraded && previousDocs > 0 && !indexDatabaseFileExists(normalized.path))) {
+        try {
+          writePersistedDbPath(previousPath)
+        } catch {
+          /* keep trying to restore the previous pointer */
+        }
         try {
           next.close()
         } catch {
           /* ignore */
         }
-        try {
-          writePersistedDbPath(previousPath)
-        } catch {
-          /* keep trying the new path on next startup if revert fails */
+        this.index = createSearchIndex({ dbPath: previousPath })
+        this.started = false
+        this.starting = false
+        this.runBackground('startup after db path resolve mismatch', () => this.startup())
+        return { ok: false, error: { code: 'E_IO', message: '新路径写入后无法解析到该位置，已保持原文件' } }
+      }
+
+      let moved = false
+      if (!sameIndexPath(previousPath, normalized.path)) {
+        moved = copied.copied
+        const leftovers = removeIndexDatabaseFiles(previousPath)
+        if (leftovers.length > 0) {
+          console.warn(`[memory-search] 索引已可用，但旧文件删除未完成: ${leftovers.join(', ')}`)
         }
-        return { ok: false, error: { code: 'E_IO', message: '无法在该路径创建索引，已保持原位置' } }
       }
-      if (this.flushTimer !== null) {
-        clearTimeout(this.flushTimer)
-        this.flushTimer = null
-      }
-      this.pendingEvents.clear()
+
       this.dbPath = normalized.path
       this.index = next
       this.started = false
       this.starting = false
-      try {
-        previousIndex.close()
-      } catch {
-        /* 已关闭 */
-      }
       this.runBackground('startup after db path change', () => this.startup())
-      return { ok: true, dbPath: this.dbPath, started: true, unchanged: false }
+      return { ok: true, dbPath: this.dbPath, started: true, unchanged: false, moved }
     } catch (error) {
       return {
         ok: false,

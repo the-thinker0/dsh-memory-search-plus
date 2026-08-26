@@ -12,6 +12,10 @@ import { loadModule, notLoaded } from '../helpers/load-module'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const loaded = await loadModule(join(here, '..', '..', 'src', 'db-path.ts'))
+const indexerLoaded = await loadModule(join(here, '..', '..', 'src', 'indexer.ts'))
+const basic = JSON.parse(readFileSync(join(here, '..', 'fixtures', 'session-basic.json'), 'utf8')) as {
+  records: unknown[]
+}
 
 describe.skipIf(!notLoaded(loaded))('db-path 模块缺失', () => {
   it('模块必须可加载', () => {
@@ -48,6 +52,10 @@ describe.skipIf(notLoaded(loaded))('db-path', () => {
   const writePersistedDbPath = loaded.mod!.writePersistedDbPath as (dbPath: string) => void
   const indexLocationFilePath = loaded.mod!.indexLocationFilePath as () => string
   const expandUserPath = loaded.mod!.expandUserPath as (input: string) => string
+  const copyIndexDatabase = loaded.mod!.copyIndexDatabase as (from: string, to: string) =>
+    { ok: true; path: string; copied: boolean } | { ok: false; error: string }
+  const removeIndexDatabaseFiles = loaded.mod!.removeIndexDatabaseFiles as (dbPath: string) => string[]
+  const indexDatabaseFileExists = loaded.mod!.indexDatabaseFileExists as (dbPath: string) => boolean
 
   describe('normalizeUserDbPath', () => {
     it('拒绝空路径、相对路径、:memory: 与 file: URI', () => {
@@ -125,5 +133,96 @@ describe.skipIf(notLoaded(loaded))('db-path', () => {
       const configPath = join(home, 'from-config.db')
       expect(resolveIndexDbPath({ configPath })).toBe(configPath)
     })
+  })
+
+  describe('copyIndexDatabase / removeIndexDatabaseFiles', () => {
+    it('复制主库和 WAL，并清掉目标残留 shm', () => {
+      const from = join(tempDir(), 'index.db')
+      const to = join(tempDir(), 'index.db')
+      writeFileSync(from, 'main')
+      writeFileSync(`${from}-wal`, 'wal')
+      writeFileSync(`${to}-wal`, 'stale-wal')
+      writeFileSync(`${to}-shm`, 'stale-shm')
+      const result = copyIndexDatabase(from, to)
+      expect(result).toEqual({ ok: true, path: to, copied: true })
+      expect(readFileSync(to, 'utf8')).toBe('main')
+      expect(readFileSync(`${to}-wal`, 'utf8')).toBe('wal')
+      expect(existsSync(`${to}-shm`)).toBe(false)
+      expect(existsSync(from)).toBe(true)
+      expect(removeIndexDatabaseFiles(from)).toEqual([])
+      expect(existsSync(from)).toBe(false)
+      expect(existsSync(`${from}-wal`)).toBe(false)
+      expect(indexDatabaseFileExists(to)).toBe(true)
+    })
+
+    it('源不存在时不报错、不创建空主库', () => {
+      const to = join(tempDir(), 'index.db')
+      const result = copyIndexDatabase(join(tempDir(), 'missing.db'), to)
+      expect(result).toMatchObject({ ok: true, copied: false })
+      expect(existsSync(to)).toBe(false)
+    })
+  })
+})
+
+describe.skipIf(notLoaded(loaded) || notLoaded(indexerLoaded))('搬迁后的 SQLite 索引仍可搜索', () => {
+  it('close → 复制 → 打开新路径 → 删除旧文件：文档数与搜索命中保持不变，且 location.json 能解析到新路径', async () => {
+    const copyIndexDatabase = loaded.mod!.copyIndexDatabase as (from: string, to: string) =>
+      { ok: true; path: string; copied: boolean } | { ok: false; error: string }
+    const removeIndexDatabaseFiles = loaded.mod!.removeIndexDatabaseFiles as (dbPath: string) => string[]
+    const writePersistedDbPath = loaded.mod!.writePersistedDbPath as (dbPath: string) => void
+    const resolveIndexDbPath = loaded.mod!.resolveIndexDbPath as () => string
+    const createSearchIndex = indexerLoaded.mod!.createSearchIndex as (options?: { dbPath?: string }) => {
+      degraded: boolean
+      status(): { indexedDocs: number; indexedSessions: number }
+      upsertRecords(records: unknown[]): void | Promise<void>
+      search(query: string): { hits: unknown[] }
+      optimize(): void
+      close(): void
+    }
+
+    const src = join(tempDir(), 'index.db')
+    const dest = join(tempDir(), 'moved', 'index.db')
+    const idx = createSearchIndex({ dbPath: src })
+    try {
+      expect(idx.degraded).toBe(false)
+      await idx.upsertRecords(basic.records)
+      idx.optimize()
+      const before = idx.status()
+      const hitsBefore = idx.search('聊天记录').hits.length
+      expect(before.indexedDocs).toBeGreaterThan(0)
+      expect(hitsBefore).toBeGreaterThanOrEqual(2)
+      idx.close()
+
+      const copied = copyIndexDatabase(src, dest)
+      expect(copied).toEqual({ ok: true, path: dest, copied: true })
+      expect(existsSync(dest)).toBe(true)
+
+      const moved = createSearchIndex({ dbPath: dest })
+      try {
+        expect(moved.degraded).toBe(false)
+        expect(moved.status().indexedDocs).toBe(before.indexedDocs)
+        expect(moved.status().indexedSessions).toBe(before.indexedSessions)
+        expect(moved.search('聊天记录').hits.length).toBe(hitsBefore)
+      } finally {
+        moved.close()
+      }
+
+      expect(removeIndexDatabaseFiles(src)).toEqual([])
+      expect(existsSync(src)).toBe(false)
+      expect(existsSync(dest)).toBe(true)
+
+      const home = tempDir()
+      process.env.DSH_HOME = home
+      delete process.env.DSH_MEMORY_SEARCH_DB
+      writePersistedDbPath(dest)
+      expect(resolveIndexDbPath()).toBe(dest)
+      expect(existsSync(dest)).toBe(true)
+    } finally {
+      try {
+        idx.close()
+      } catch {
+        /* already closed */
+      }
+    }
   })
 })

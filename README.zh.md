@@ -32,7 +32,7 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 - 默认上限：1 GiB。
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=<MiB>`：调整上限（64–16384 MiB）。
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=0`：显式选择无限索引。
-- 设置页可指定索引数据库路径（目录或 `.db` 文件）。选择会写入 `${DSH_HOME}/storages/memory-search/location.json`，即使数据库文件被搬走也能找到。
+- 设置页可指定索引数据库路径（目录或 `.db` 文件）。保存后会把当前 `index.db`（及 WAL 附属文件）搬到新位置并删除旧文件；选择写入 `${DSH_HOME}/storages/memory-search/location.json`。
 - `DSH_MEMORY_SEARCH_DB=<绝对路径>`：无 UI 覆盖时使用该路径。
 
 索引是派生缓存；容量淘汰不会修改 DSH 会话文件。手动重建会重新读取事实源，并再次按照当前容量预算收敛。

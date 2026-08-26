@@ -32,7 +32,7 @@ Measured numbers from the bundled benchmark (`scripts/bench.mjs`) are recorded i
 - Default: 1 GiB.
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=<MiB>` changes the limit (64–16384 MiB).
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=0` explicitly selects an unlimited index.
-- Settings can choose the index database path (a directory or `.db` file). The choice is stored at `${DSH_HOME}/storages/memory-search/location.json` so the plugin can still find it after the file is moved.
+- Settings can choose the index database path (a directory or `.db` file). Saving moves the live `index.db` (and WAL sidecars) there and deletes the old files. The chosen location is stored at `${DSH_HOME}/storages/memory-search/location.json`.
 - `DSH_MEMORY_SEARCH_DB=<absolute path>` is used when there is no UI override.
 
 The index is a derivative cache. Eviction never modifies DSH session files; a manual rebuild rereads the source and converges to the configured budget again.
