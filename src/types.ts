@@ -46,11 +46,18 @@ export interface SearchHit {
 
 export type SurfaceFilter = Surface | 'all'
 
+/** Speaker filter for search. `all` keeps every indexed event type. */
+export type SearchRoleFilter = 'all' | 'user' | 'assistant' | 'tool'
+
 export interface SearchOptions {
   limit?: number
   /** Filters docs by their surface; default `all`. `shadowed` docs are
    * dropped at rebuild, so hits are effectively current/log-only. */
   surface?: SurfaceFilter
+  /** Filters docs by speaker. Applied in recall (before LIMIT), not as a
+   * post-cut of mixed hits — otherwise a user-only query can still be
+   * dominated by Agent paraphrases of the same words. */
+  role?: SearchRoleFilter
 }
 
 export interface SearchResult {

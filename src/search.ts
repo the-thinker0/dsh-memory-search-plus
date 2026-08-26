@@ -10,7 +10,7 @@
  *    片段由 buildSnippet 生成（ADR-6 两层语义）
  */
 
-import type { SearchHit } from './types.ts'
+import type { SearchHit, SearchRoleFilter } from './types.ts'
 import { MAX_TEXT, SNIPPET_RADIUS } from './types.ts'
 
 /**
@@ -115,6 +115,30 @@ export function hitRoleOf(type: string): string {
   if (type === 'assistant/message') return 'assistant'
   if (type === 'tool/call' || type === 'tool/result') return 'tool'
   return 'other'
+}
+
+/** Coerce an RPC/option value; unknown → `all` (do not fail the query). */
+export function parseSearchRole(raw: unknown): SearchRoleFilter {
+  return raw === 'user' || raw === 'assistant' || raw === 'tool' || raw === 'all' ? raw : 'all'
+}
+
+/** Event types included in a speaker filter; `null` means no type constraint. */
+export function typesForRole(role: SearchRoleFilter): readonly string[] | null {
+  switch (role) {
+    case 'user':
+      return ['user/message']
+    case 'assistant':
+      return ['assistant/message']
+    case 'tool':
+      return ['tool/call', 'tool/result']
+    default:
+      return null
+  }
+}
+
+export function typeMatchesRole(type: string, role: SearchRoleFilter): boolean {
+  const types = typesForRole(role)
+  return types === null || types.includes(type)
 }
 
 /**

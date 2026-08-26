@@ -50,6 +50,12 @@ describe.skipIf(notLoaded(indexerMod))('降级路径 (src/indexer.ts)', () => {
       // 搜索语义在降级模式下依然成立（span 正确）
       const u = r.hits.find((h: any) => h.seq === 2);
       expect(u.spans).toEqual([[5, 9]]);
+      const users = await idx.search('查找', { role: 'user' });
+      expect(users.hits.length).toBeGreaterThan(0);
+      expect(users.hits.every((h: any) => h.role === 'user')).toBe(true);
+      const agents = await idx.search('查找', { role: 'assistant' });
+      expect(agents.hits.length).toBeGreaterThan(0);
+      expect(agents.hits.every((h: any) => h.role === 'assistant')).toBe(true);
     } finally {
       try { idx.close(); } catch { /* ignore */ }
     }

@@ -53,20 +53,45 @@ export function contentText(content: unknown): string {
   return joinText(parts)
 }
 
+/** dsh 会话 UI：`user/message` 且 `source.kind !== 'user'` 是注入上下文
+ * （子 Agent 任务、skill、会话召回、压缩摘要），不是人打的字。
+ * 缺 source 的旧日志按真人发言处理。 */
+export function isHumanUserMessage(event: SessionEvent): boolean {
+  if (event.type !== 'user/message') return false
+  const source = event.data?.source
+  if (source === null || source === undefined || typeof source !== 'object') return true
+  return (source as { kind?: unknown }).kind === 'user'
+}
+
 /** 单事件文本抽取。返回 "" 表示该事件应跳过索引。
  *
- * ADR-12（v1 范围收敛——用户验收裁定）：只索引**会话可见正文**——
- *  - user/message（用户发给 Agent 的可见文字）
+ * 索引范围（ADR-12 按用户验收两轮修订）：会话可见正文 + 工具文字——
+ *  - user/message 且 source.kind==='user'（人发给 Agent 的可见文字；含 steering）
  *  - assistant/message（Agent 最终展示的可见文字，含正文中的代码块/Markdown/报错）
- * tool 调用参数/输出、todo、turn 统计等运行痕迹**不进入索引**（避免技术噪声污染
- * 结果与索引膨胀）；后续向 Memory Search 扩展时再放开。 */
+ *  - tool/call（工具名 + 参数）、tool/result（输出 + 错误名/码）——用户裁定纳入
+ *    （筛选标签「工具」，命中行黄色左标）
+ *  - 注入上下文、todo、turn 统计等**不进入索引**。 */
 export function extractSessionEventText(event: SessionEvent): string {
   const data = event.data as Record<string, unknown> | null | undefined
   switch (event.type) {
     case 'user/message':
+      if (!isHumanUserMessage(event)) return ''
       return contentText(data?.content)
     case 'assistant/message':
       return contentText((data?.message as Record<string, unknown> | undefined)?.content)
+    case 'tool/call':
+      return joinText([
+        typeof data?.name === 'string' ? data.name : '',
+        typeof data?.arguments === 'string' ? data.arguments : '',
+      ])
+    case 'tool/result': {
+      const error = data?.error as Record<string, unknown> | undefined
+      return joinText([
+        contentText((data?.message as Record<string, unknown> | undefined)?.content),
+        typeof error?.name === 'string' ? error.name : '',
+        typeof error?.code === 'string' ? error.code : '',
+      ])
+    }
     default:
       return ''
   }

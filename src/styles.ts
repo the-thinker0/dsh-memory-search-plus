@@ -216,6 +216,7 @@ export const STYLES = `
 /* 用户验收反馈：用户/Agent 命中行加左侧色条，扫一眼即区分谁说的。 */
 .msp-hit-user { box-shadow: inset 3px 0 0 0 var(--dsw-alias-brand-primary, #4c8dff); }
 .msp-hit-assistant { box-shadow: inset 3px 0 0 0 var(--dsw-alias-state-success-primary, #46a758); }
+.msp-hit-tool { box-shadow: inset 3px 0 0 0 var(--dsw-alias-state-warn-primary, #f5a623); }
 .msp-hit-other { box-shadow: inset 3px 0 0 0 var(--dsw-alias-border-l2, rgba(127,127,127,0.35)); }
 .msp-hit-text {
   flex: 1 1 auto; min-width: 0;

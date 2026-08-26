@@ -238,6 +238,19 @@ describe.skipIf(skip)('search 集成 (indexer.search)', () => {
     expect(tr.hits.find((h: any) => h.seq === 15)?.role).toBe('tool');
   });
 
+  it('role 过滤在召回阶段生效：同词只返回该角色，不混入 Agent 复述', async () => {
+    const idx = await makeIndex();
+    const mixed = await idx.search('查找', { role: 'all' });
+    expect(mixed.hits.some((h: any) => h.role === 'user')).toBe(true);
+    expect(mixed.hits.some((h: any) => h.role === 'assistant')).toBe(true);
+    const users = await idx.search('查找', { role: 'user' });
+    expect(users.hits.length).toBeGreaterThan(0);
+    expect(users.hits.every((h: any) => h.role === 'user')).toBe(true);
+    const agents = await idx.search('查找', { role: 'assistant' });
+    expect(agents.hits.length).toBeGreaterThan(0);
+    expect(agents.hits.every((h: any) => h.role === 'assistant')).toBe(true);
+  });
+
   it('消息级定位：anchorKey 精确（"13:input-messageu-1"）', async () => {
     const idx = await makeIndex();
     const r = await idx.search('查找聊天记录');

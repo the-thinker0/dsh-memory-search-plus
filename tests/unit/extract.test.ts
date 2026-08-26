@@ -42,8 +42,9 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
 
   describe('抽取语义（ADR-12 v1 范围：仅 user/assistant 可见正文入索引）', () => {
     for (const c of cases) {
-      const inScope = c.event.type === 'user/message' || c.event.type === 'assistant/message';
-      it(`${c.name} → ${inScope ? JSON.stringify(c.expectedText) : '""（v1 不索引运行痕迹）'}`, () => {
+      // ADR-12 二轮修订：user/assistant/tool-call/tool-result 入索引；todo/turn-end 排除
+      const inScope = ['user/message', 'assistant/message', 'tool/call', 'tool/result'].includes(c.event.type);
+      it(`${c.name} → ${inScope ? JSON.stringify(c.expectedText) : '""（不索引运行统计）'}`, () => {
         const fn = loaded.mod!.extractSessionEventText as (e: any) => string;
         expect(fn(c.event)).toBe(inScope ? c.expectedText : '');
       });
@@ -111,5 +112,46 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
       surface: 'current',
       anchorKey: '13:input-messageabc',
     });
+  });
+
+  it('注入上下文（user/message 且 source.kind!==user）不进入索引', () => {
+    const extract = loaded.mod!.extractSessionEventText as (e: any) => string;
+    const build = loaded.mod!.buildIndexRecordsFromEvents as (id: string, events: any[]) => any[];
+    const injected = {
+      type: 'user/message',
+      seq: 4,
+      time: 20,
+      data: {
+        id: 'inj-1',
+        source: { kind: 'plugin', plugin: 'subagent' },
+        content: [{ type: 'text', text: '子 Agent 任务上下文：查找聊天记录' }],
+      },
+    };
+    const compact = {
+      type: 'user/message',
+      seq: 5,
+      time: 21,
+      data: {
+        id: 'c-1',
+        source: { kind: 'plugin', plugin: 'compact' },
+        content: [{ type: 'text', text: '压缩摘要：查找聊天记录' }],
+      },
+    };
+    const human = {
+      type: 'user/message',
+      seq: 6,
+      time: 22,
+      data: {
+        id: 'u-1',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '查找聊天记录' }],
+      },
+    };
+    expect(extract(injected)).toBe('');
+    expect(extract(compact)).toBe('');
+    expect(extract(human)).toBe('查找聊天记录');
+    const records = build('ses-1', [injected, compact, human]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ seq: 6, text: '查找聊天记录' });
   });
 });

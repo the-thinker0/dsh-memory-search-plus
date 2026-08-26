@@ -58,7 +58,7 @@ export interface IndexStatus {
  * package's own type module.
  */
 export interface RemoteMemorySearch {
-  search(args: { query: string; limit?: number }): Promise<unknown>
+  search(args: { query: string; limit?: number; role?: 'all' | 'user' | 'assistant' | 'tool' }): Promise<unknown>
   status(): Promise<unknown>
   reindex(): Promise<unknown>
 }
@@ -84,7 +84,7 @@ export function unwrapRemotePayload(payload: unknown): unknown {
 export async function callRemote(remote: RemoteMemorySearch, method: RemoteMethod, args?: unknown): Promise<unknown> {
   switch (method) {
     case 'search':
-      return unwrapRemotePayload(await remote.search(args as { query: string; limit?: number }))
+      return unwrapRemotePayload(await remote.search(args as { query: string; limit?: number; role?: 'all' | 'user' | 'assistant' | 'tool' }))
     case 'status':
       return unwrapRemotePayload(await remote.status())
     case 'reindex':

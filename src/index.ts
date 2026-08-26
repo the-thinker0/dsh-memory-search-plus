@@ -27,7 +27,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createSearchIndex } from './indexer.ts'
-import { anchorKeyFor, buildIndexRecordsFromEvents, extractSessionEventText } from './extract.ts'
+import { anchorKeyFor, buildIndexRecordsFromEvents, extractSessionEventText, isHumanUserMessage } from './extract.ts'
+import { parseSearchRole } from './search.ts'
 import {
   DEFAULT_REINDEX_CONCURRENCY,
   DEFAULT_SEARCH_LIMIT,
@@ -417,20 +418,26 @@ class MemorySearchRemoteService extends TypertRemoteService {
       return null
     }
     const anchorBySeq = new Map<number, string | null>()
+    const skipUserInjection = new Set<number>()
     for (const event of rawEvents) {
       if (event === null || typeof event !== 'object') continue
       if (typeof event.seq !== 'number') continue
       anchorBySeq.set(event.seq, anchorKeyFor(event))
+      if (event.type === 'user/message' && !isHumanUserMessage(event)) skipUserInjection.add(event.seq)
     }
-    const records: IndexRecord[] = docs.map((doc) => ({
-      sessionId,
-      seq: doc.seq,
-      type: doc.type,
-      time: doc.time,
-      surface: doc.surface,
-      text: doc.text,
-      anchorKey: anchorBySeq.get(doc.seq) ?? null,
-    }))
+    const records: IndexRecord[] = []
+    for (const doc of docs) {
+      if (skipUserInjection.has(doc.seq)) continue
+      records.push({
+        sessionId,
+        seq: doc.seq,
+        type: doc.type,
+        time: doc.time,
+        surface: doc.surface,
+        text: doc.text,
+        anchorKey: anchorBySeq.get(doc.seq) ?? null,
+      })
+    }
     for (const doc of docs) {
       if (Number.isSafeInteger(doc.seq)) maxSeq = Math.max(maxSeq, doc.seq)
     }
@@ -862,8 +869,9 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // @Remote 方法（纯 JSON 往返；wire 命名 'memory-search/*' → 客户端 remote.memorySearch）
   // -------------------------------------------------------------------------
   async search(request: unknown): Promise<unknown> {
-    const payload = (request ?? {}) as { query?: unknown; limit?: unknown }
+    const payload = (request ?? {}) as { query?: unknown; limit?: unknown; role?: unknown }
     const query = typeof payload.query === 'string' ? payload.query : ''
+    const role = parseSearchRole(payload.role)
     const limit =
       typeof payload.limit === 'number' && Number.isFinite(payload.limit) && payload.limit > 0
         ? Math.min(Math.floor(payload.limit), MAX_SEARCH_LIMIT)
@@ -887,7 +895,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
           partial: false,
         }
       }
-      const result = this.index.search(query, { limit })
+      const result = this.index.search(query, { limit, role })
       if (result.ok && result.hits.length > 0) {
         await this.upgradeTitles(result.hits)
       }

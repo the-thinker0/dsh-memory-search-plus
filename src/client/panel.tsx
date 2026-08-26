@@ -193,25 +193,25 @@ function MarkedText({ text, spans }: { text: string; spans: [number, number][] }
   return <>{nodes}</>
 }
 
-// v1 UX（用户验收）：筛选只保留可见对话角色——全部 / 我（用户）/ Agent；
-// tool 与 'other' 命中随索引收缩（ADR-12：仅索引 user/assistant 可见文字）自然消失。
-const ROLE_CHIPS: readonly RoleFilter[] = ['all', 'user', 'assistant']
+// 用户验收二轮：工具文字重新纳入索引——筛选恢复 全部 / 用户 / Agent / 工具；
+// 'other'（注入上下文等）不索引，不设标签。
+const ROLE_CHIPS: readonly RoleFilter[] = ['all', 'user', 'assistant', 'tool']
 
 export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, openSubagent, remote }: PanelProps) {
   const overlay = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot)
   const [query, setQuery] = useState('')
   const [state, setState] = useState<SearchState>({ kind: 'idle' })
   const [status, setStatus] = useState<IndexStatus>({ phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null })
-  const [roleFilter, setRoleFilter] = useState<RoleFilter>('all')
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>('user')
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const seqRef = useRef(0)
   const debounceRef = useRef<number | undefined>(undefined)
   const { open, toast } = overlay
 
-  const runSearch = useCallback(async (q: string, seq: number) => {
+  const runSearch = useCallback(async (q: string, seq: number, role: RoleFilter) => {
     try {
-      const payload = await callRemote(remote, 'search', { query: q, limit: SEARCH_LIMIT })
+      const payload = await callRemote(remote, 'search', { query: q, limit: SEARCH_LIMIT, role })
       if (seqRef.current !== seq) return
       const result = normalizeSearch(payload)
       if (result.error !== null) setState({ kind: 'error', message: result.error, errorCode: result.errorCode })
@@ -222,7 +222,7 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
     }
   }, [remote])
 
-  // Debounced search on query change (300 ms).
+  // Debounced search on query / speaker-filter change (300 ms).
   useEffect(() => {
     const q = query.trim()
     if (q === '') {
@@ -234,12 +234,12 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
     debounceRef.current = window.setTimeout(() => {
       const seq = seqRef.current + 1
       seqRef.current = seq
-      void runSearch(q, seq)
+      void runSearch(q, seq, roleFilter)
     }, DEBOUNCE_MS)
     return () => {
       if (debounceRef.current !== undefined) window.clearTimeout(debounceRef.current)
     }
-  }, [query, runSearch])
+  }, [query, roleFilter, runSearch])
 
   // Re-run a persisted query each time the panel opens (the entry stays
   // mounted, so `query` is read at open-time on purpose).
@@ -254,7 +254,7 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
       setState((previous) => ({ kind: 'searching', previous: previous.kind === 'done' ? previous.hits : [] }))
       const seq = seqRef.current + 1
       seqRef.current = seq
-      void runSearch(q, seq)
+      void runSearch(q, seq, roleFilter)
     }
     return () => {
       window.cancelAnimationFrame(frame)
@@ -340,7 +340,7 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
     if (debounceRef.current !== undefined) window.clearTimeout(debounceRef.current)
     const seq = seqRef.current + 1
     seqRef.current = seq
-    void runSearch(q, seq)
+    void runSearch(q, seq, roleFilter)
   }
 
   const shownHits = state.kind === 'done'

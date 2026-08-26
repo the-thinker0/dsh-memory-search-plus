@@ -25,7 +25,7 @@ import { mkdirSync, renameSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { tokenize, buildFtsQuery } from './tokenizer.ts'
-import { composeHit } from './search.ts'
+import { composeHit, parseSearchRole, typeMatchesRole, typesForRole } from './search.ts'
 import {
   DEFAULT_SEARCH_LIMIT,
   MAX_INDEX_TEXT_CHARS,
@@ -444,6 +444,7 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
     if (terms.length === 0) return { ok: true, hits: [], truncated: false }
     const limit = normalizeLimit(options.limit)
     const surface = options.surface ?? 'all'
+    const role = parseSearchRole(options.role)
 
     let rows: Array<Record<string, unknown>>
     try {
@@ -452,21 +453,27 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
       if (fts === '') return { ok: true, hits: [], truncated: false }
       // 性能处方（architect §(b)）：不做 SQL 全量排序（1M 匹配集排序为瓶颈），
       // 交由 FTS5 bm25 默认序 + LIMIT 300 提前截断；排序在 JS 侧对 ≤300 候选执行（下方 sortByRank）。
-      if (surface === 'all') {
-        rows = sqlite
-          .prepare(
-            `SELECT ${HIT_COLUMNS} FROM ftsevents WHERE ftsevents MATCH ? ` +
-              `LIMIT ?`,
-          )
-          .all(fts, RECALL_LIMIT)
-      } else {
-        rows = sqlite
-          .prepare(
-            `SELECT ${HIT_COLUMNS} FROM ftsevents WHERE ftsevents MATCH ? AND surface = ? ` +
-              `LIMIT ?`,
-          )
-          .all(fts, surface, RECALL_LIMIT)
+      // Speaker filter belongs in recall: post-filtering mixed LIMIT hits
+      // lets Agent paraphrases crowd out the user's own lines.
+      const types = typesForRole(role)
+      let sql = `SELECT ${HIT_COLUMNS} FROM ftsevents WHERE ftsevents MATCH ?`
+      const params: unknown[] = [fts]
+      if (surface !== 'all') {
+        sql += ' AND surface = ?'
+        params.push(surface)
       }
+      if (types !== null) {
+        if (types.length === 1) {
+          sql += ' AND type = ?'
+          params.push(types[0])
+        } else {
+          sql += ` AND type IN (${types.map(() => '?').join(',')})`
+          params.push(...types)
+        }
+      }
+      sql += ' LIMIT ?'
+      params.push(RECALL_LIMIT)
+      rows = sqlite.prepare(sql).all(...params)
     } catch (error) {
       return {
         ok: false,
@@ -717,11 +724,13 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
       ? DEFAULT_SEARCH_LIMIT
       : Math.min(MAX_SEARCH_LIMIT, Math.max(1, Math.floor(rawLimit)))
     const surface = options.surface ?? 'all'
+    const role = parseSearchRole(options.role)
 
     const candidates: IndexRecord[] = []
     for (const bucket of docs.values()) {
       for (const record of bucket.values()) {
         if (surface !== 'all' && record.surface !== surface) continue
+        if (!typeMatchesRole(record.type, role)) continue
         const lower = record.text.toLowerCase()
         if (terms.every((term) => lower.includes(term))) candidates.push(record)
       }
