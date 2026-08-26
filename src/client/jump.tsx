@@ -25,6 +25,13 @@ export interface JumpContext {
   readonly bindingSession: (sessionId: string) => SessionFaceLike | undefined
   /** Select a session as current; may throw for unknown ids. */
   readonly openSession: (sessionId: string) => void
+  /**
+   * 子代理会话专用打开通道（可选）：`ctx.sessions.subagentAddress(id)` 解析直接父地址，
+   * 命中子代理会话时必须走 `openSubagent(address)`——直接 `open(childId)` 对子代理
+   * 不产生 binding，定位会永远失败（用户验收实测）。
+   */
+  readonly resolveSubagent?: ((sessionId: string) => { parentSessionId: string; childSessionId: string } | undefined) | undefined
+  readonly openSubagent?: ((address: { parentSessionId: string; childSessionId: string }) => void) | undefined
 }
 
 export interface SessionFaceLike {
@@ -206,8 +213,15 @@ export async function jumpToAnchor(
   context: JumpContext,
 ): Promise<JumpOutcome> {
   if (sessionId === '' || anchorKey === '') return { ok: false, reason: 'error' }
+  // 子代理会话（AgentTeams 成员等）必须经 openSubagent 打开，否则 binding 永不出现。
+  const subagentAddress =
+    typeof context.resolveSubagent === 'function' ? context.resolveSubagent(sessionId) : undefined
   try {
-    context.openSession(sessionId)
+    if (subagentAddress !== undefined && typeof context.openSubagent === 'function') {
+      context.openSubagent(subagentAddress)
+    } else {
+      context.openSession(sessionId)
+    }
   } catch {
     return { ok: false, reason: 'no-binding' }
   }

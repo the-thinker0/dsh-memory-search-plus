@@ -45,7 +45,7 @@ const zh = {
   'panel.filter': '按角色筛选',
   'panel.close': '关闭',
   'role.all': '全部',
-  'role.user': '我',
+  'role.user': '用户',
   'role.assistant': 'Agent',
   'role.tool': '工具',
   'role.other': '其他',
@@ -85,7 +85,7 @@ const en = {
   'panel.filter': 'Filter by role',
   'panel.close': 'Close',
   'role.all': 'All',
-  'role.user': 'Me',
+  'role.user': 'User',
   'role.assistant': 'Agent',
   'role.tool': 'Tool',
   'role.other': 'Other',
@@ -173,6 +173,9 @@ export async function apply(ctx: any): Promise<void> {
     inject: () => ({
       openSession: (sessionId: string) => ctx.sessions.open(sessionId),
       bindingSession: (sessionId: string) => ctx.sessions.binding(sessionId)?.session,
+      resolveSubagent: (sessionId: string) => ctx.sessions.subagentAddress(sessionId),
+      openSubagent: (address: { parentSessionId: string; childSessionId: string }) =>
+        ctx.sessions.openSubagent(address),
       remote: memorySearch,
     }),
   }, SearchPanel))
