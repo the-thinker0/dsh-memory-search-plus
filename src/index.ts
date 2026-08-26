@@ -680,7 +680,9 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   // -------------------------------------------------------------------------
-  // 标题升级：upgradeTitlesWith（H1 修复；失败回退 id 前 8 位）
+  // 标题升级：upgradeTitlesWith（H1 修复；失败回退 id 前 8 位）。
+  // 用户验收反馈：子代理会话（AgentTeams 成员等）通常无自身标题 → 显示 "session-xxxx"
+  // 无意义。改为：子代理标题 = 「父会话标题 › 子标题/子 id 前 8 位」。
   // -------------------------------------------------------------------------
   private async upgradeTitles(hits: SearchHit[]): Promise<void> {
     const sessionQuery = this.queryService()
@@ -688,6 +690,51 @@ class MemorySearchRemoteService extends TypertRemoteService {
     const read = async (ids: string[]): Promise<unknown[]> =>
       (await sessionQuery.readTitleSnapshots(ids)) as unknown[]
     await upgradeTitlesWith(hits, read)
+    // 二次增强：仍是无意义回退标题（= 原始 id 前 8 位）的命中，用父会话标题修饰为
+    // 「父标题 › 子id前8位」（子代理会话通常无自身标题）。
+    try {
+      const sessions = (await sessionQuery.listSessions()) as Array<{ header?: { id?: string; parentSession?: string } }>
+      const parentOf = new Map<string, string>()
+      for (const rec of sessions) {
+        const id = rec?.header?.id
+        const parent = rec?.header?.parentSession
+        if (typeof id === 'string' && typeof parent === 'string' && parent.length > 0) {
+          parentOf.set(id, parent)
+        }
+      }
+      const fallbackPrefix = (id: string): string => id.slice(0, 8)
+      const needParent = new Set<string>()
+      for (const hit of hits) {
+        const parent = parentOf.get(hit.sessionId)
+        if (parent === undefined) continue
+        if (!hit.sessionTitle.startsWith(fallbackPrefix(hit.sessionId))) continue
+        needParent.add(parent)
+      }
+      if (needParent.size > 0) {
+        const parentTitles = new Map<string, string>()
+        const observations = (await sessionQuery.readTitleSnapshots([...needParent])) as Array<{
+          sessionId?: string
+          value?: { title?: { title?: string } }
+        }>
+        for (const observation of observations) {
+          const title = observation?.value?.title?.title
+          if (observation?.sessionId !== undefined && typeof title === 'string' && title.length > 0) {
+            parentTitles.set(observation.sessionId, title)
+          }
+        }
+        for (const hit of hits) {
+          const parent = parentOf.get(hit.sessionId)
+          if (parent === undefined) continue
+          if (!hit.sessionTitle.startsWith(fallbackPrefix(hit.sessionId))) continue
+          const parentTitle = parentTitles.get(parent)
+          if (parentTitle !== undefined && parentTitle.length > 0) {
+            hit.sessionTitle = `${parentTitle} › ${hit.sessionTitle}`
+          }
+        }
+      }
+    } catch {
+      /* 父标题修饰失败不致命 */
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -226,11 +226,24 @@ export async function jumpToAnchor(
     return { ok: false, reason: 'no-binding' }
   }
   const session = await waitForSession(sessionId, context)
-  if (session === null) return { ok: false, reason: 'no-binding' }
+  if (session === null) {
+    console.warn(`[memory-search] jump 诊断: 会话 ${sessionId} 打开后 ${BINDING_WAITS} 帧内 binding 未就绪`)
+    return { ok: false, reason: 'no-binding' }
+  }
   const present = await pageToAnchor(session, anchorKey)
-  if (!present) return { ok: false, reason: 'compacted' }
+  if (!present) {
+    const snapshot = session.getSnapshot()
+    console.warn(
+      `[memory-search] jump 诊断: 锚点 ${anchorKey} 不在快照（hasMore=${String(snapshot.hasMore)}，` +
+        `已加载 ${snapshot.chat.order.length} 行）。可能被压缩替换，或锚点公式与 UI 不一致`,
+    )
+    return { ok: false, reason: 'compacted' }
+  }
   const rendered = await renderedAnchor(anchorKey)
-  if (rendered === null) return { ok: false, reason: 'not-rendered' }
+  if (rendered === null) {
+    console.warn(`[memory-search] jump 诊断: 锚点 ${anchorKey} 在快照中但 ${FRAME_WAITS} 帧内未渲染成 DOM 行`)
+    return { ok: false, reason: 'not-rendered' }
+  }
   const { anchor, scrollport } = rendered
   scrollport.scrollTop += anchor.getBoundingClientRect().top - scrollport.getBoundingClientRect().top
   anchor.setAttribute('data-mhsp-target', '')

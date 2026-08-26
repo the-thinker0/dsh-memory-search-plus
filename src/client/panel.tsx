@@ -476,14 +476,14 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
                     {locatable ? (
                       <button
                         type="button"
-                        className={`msp-hit${busy ? ' msp-hit-busy' : ''}`}
+                        className={`msp-hit msp-hit-${roleOf(hit)}${busy ? ' msp-hit-busy' : ''}`}
                         onClick={() => { void jumpToHit(hit) }}
                         disabled={busy}
                       >
                         {content}
                       </button>
                     ) : (
-                      <div className="msp-hit msp-hit-static" title={t('panel.notLocatable')}>
+                      <div className={`msp-hit msp-hit-static msp-hit-${roleOf(hit)}`} title={t('panel.notLocatable')}>
                         {content}
                       </div>
                     )}
