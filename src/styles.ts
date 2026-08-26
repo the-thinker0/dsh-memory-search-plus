@@ -124,8 +124,14 @@ export const STYLES = `
 }
 @media (max-width: 900px) {
   .msp-overlay-root { left: 12px; right: 12px; width: auto; transform: none; }
+  .msp-overlay-root.msp-overlay-moved { right: auto; }
 }
-.msp-panel-header { display: flex; align-items: center; gap: 8px; }
+.msp-panel-header {
+  display: flex; align-items: center; gap: 8px;
+  cursor: grab; user-select: none; touch-action: none;
+}
+.msp-overlay-dragging,
+.msp-overlay-dragging .msp-panel-header { cursor: grabbing; }
 .msp-panel-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 14px/20px sans-serif; }
 .msp-close-btn {
   display: inline-flex; align-items: center; justify-content: center;

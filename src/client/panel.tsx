@@ -2,7 +2,7 @@
  * memory-search-plus — ChatGPT/VSCode-style search panel (shell.overlay).
  *
  * A floating panel (≤560px wide, ≤70vh) anchored near the top of the
- * viewport: search input (auto-focused, 300 ms debounce), result count,
+ * viewport and draggable from its title bar: search input (auto-focused, 300 ms debounce), result count,
  * role filter chips (all / user / assistant / tool), hits grouped by
  * session with relative session time, and per-hit snippet with `<mark>`
  * highlights. Clicking a hit jumps the live conversation to the exact
@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import type { ReactNode } from 'react'
+import type { PointerEvent, ReactNode } from 'react'
 import {
   callRemote,
   emptyIndexStatus,
@@ -159,6 +159,27 @@ export function snippetView(hit: SearchHit): { text: string; spans: [number, num
   }
 }
 
+/**
+ * Keep a dragged overlay inside the viewport. If the panel is larger than
+ * the viewport, pin it to the margin instead of letting it escape.
+ */
+export function clampOverlayPosition(
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { left: number; top: number } {
+  const maxLeft = Math.max(margin, viewportWidth - width - margin)
+  const maxTop = Math.max(margin, viewportHeight - height - margin)
+  return {
+    left: Math.min(maxLeft, Math.max(margin, left)),
+    top: Math.min(maxTop, Math.max(margin, top)),
+  }
+}
+
 function relativeTime(epochMs: number): string {
   const diff = Date.now() - epochMs
   const rtf = new Intl.RelativeTimeFormat(navigator.language, { numeric: 'auto' })
@@ -207,8 +228,18 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('user')
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    origLeft: number
+    origTop: number
+  } | null>(null)
   const seqRef = useRef(0)
   const debounceRef = useRef<number | undefined>(undefined)
+  const [panelPos, setPanelPos] = useState<{ left: number; top: number } | null>(null)
+  const [dragging, setDragging] = useState(false)
   const { open, toast } = overlay
 
   const runSearch = useCallback(async (q: string, seq: number, role: RoleFilter) => {
@@ -300,6 +331,73 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
     return () => window.clearTimeout(timer)
   }, [toast, overlay.toastSeq])
 
+  useEffect(() => {
+    if (panelPos === null) return
+    const onResize = (): void => {
+      const panel = panelRef.current
+      if (panel === null) return
+      setPanelPos((current) => current === null ? current : clampOverlayPosition(
+        current.left,
+        current.top,
+        panel.offsetWidth,
+        panel.offsetHeight,
+        window.innerWidth,
+        window.innerHeight,
+      ))
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [panelPos === null])
+
+  useEffect(() => {
+    if (open) return
+    dragRef.current = null
+    setDragging(false)
+  }, [open])
+
+  const onHeaderPointerDown = (event: PointerEvent<HTMLElement>): void => {
+    if (event.button !== 0) return
+    const target = event.target
+    if (!(target instanceof Element) || target.closest('.msp-close-btn') !== null) return
+    const panel = panelRef.current
+    if (panel === null) return
+    const rect = panel.getBoundingClientRect()
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      origLeft: rect.left,
+      origTop: rect.top,
+    }
+    setPanelPos({ left: rect.left, top: rect.top })
+    setDragging(true)
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const onHeaderPointerMove = (event: PointerEvent<HTMLElement>): void => {
+    const drag = dragRef.current
+    const panel = panelRef.current
+    if (drag === null || panel === null || event.pointerId !== drag.pointerId) return
+    setPanelPos(clampOverlayPosition(
+      drag.origLeft + (event.clientX - drag.startX),
+      drag.origTop + (event.clientY - drag.startY),
+      panel.offsetWidth,
+      panel.offsetHeight,
+      window.innerWidth,
+      window.innerHeight,
+    ))
+  }
+
+  const endHeaderDrag = (event: PointerEvent<HTMLElement>): void => {
+    if (dragRef.current === null || event.pointerId !== dragRef.current.pointerId) return
+    dragRef.current = null
+    setDragging(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }
+
   // Restore in-conversation <mark> nodes and flush timers on unmount.
   useEffect(
     () => () => {
@@ -375,10 +473,23 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
 
   return createPortal(
     <div className="msp-overlay-layer">
-    <div className="msp-overlay-root" role="dialog" aria-modal="true" aria-label={t('panel.title')}>
-      <header className="msp-panel-header">
+    <div
+      ref={panelRef}
+      className={`msp-overlay-root${dragging ? ' msp-overlay-dragging' : ''}${panelPos !== null ? ' msp-overlay-moved' : ''}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('panel.title')}
+      style={panelPos === null ? undefined : { left: panelPos.left, top: panelPos.top, right: 'auto', transform: 'none' }}
+    >
+      <header
+        className="msp-panel-header"
+        onPointerDown={onHeaderPointerDown}
+        onPointerMove={onHeaderPointerMove}
+        onPointerUp={endHeaderDrag}
+        onPointerCancel={endHeaderDrag}
+      >
         <span className="msp-panel-title" aria-hidden="true">{t('panel.title')}</span>
-        <button type="button" className="msp-close-btn" aria-label={t('panel.close')} onClick={() => closeOverlay()}>
+        <button type="button" className="msp-close-btn" aria-label={t('panel.close')} onClick={() => closeOverlay()} onPointerDown={(event) => event.stopPropagation()}>
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <line x1="4" y1="4" x2="12" y2="12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             <line x1="12" y1="4" x2="4" y2="12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />

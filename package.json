@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-search-plus",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Local, storage-bounded cross-session search for DeepSeek Harness conversations with SQLite FTS5, Chinese segmentation, and message-level jump targeting",
   "keywords": [
     "deepseek",

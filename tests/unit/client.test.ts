@@ -33,6 +33,8 @@ const groupHits = (h: any) => (panelMod.mod as any).groupHits(h);
 const shiftSpans = (s: any, b: number, l: number) => (panelMod.mod as any).shiftSpans(s, b, l);
 const mergeRanges = (r: any) => (panelMod.mod as any).mergeRanges(r);
 const snippetView = (h: any) => (panelMod.mod as any).snippetView(h);
+const clampOverlayPosition = (l: number, t: number, w: number, h: number, vw: number, vh: number, m?: number) =>
+  (panelMod.mod as any).clampOverlayPosition(l, t, w, h, vw, vh, m);
 const normalizeSearch = (p: any) => (rpcMod.mod as any).normalizeSearch(p);
 const normalizeStatus = (p: any) => (rpcMod.mod as any).normalizeStatus(p);
 const callRemote = (r: any, m: string, a?: unknown) => (rpcMod.mod as any).callRemote(r, m, a);
@@ -90,6 +92,18 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
     it('相邻合并', () => expect(mergeRanges([[0, 2], [2, 5]])).toEqual([[0, 5]]));
     it('乱序排序', () => expect(mergeRanges([[5, 7], [0, 2]])).toEqual([[0, 2], [5, 7]]));
     it('包含合并', () => expect(mergeRanges([[0, 5], [2, 3]])).toEqual([[0, 5]]));
+  });
+
+  describe('clampOverlayPosition', () => {
+    it('在视口内不改', () => {
+      expect(clampOverlayPosition(40, 50, 200, 100, 800, 600)).toEqual({ left: 40, top: 50 });
+    });
+    it('越出右下角钳回', () => {
+      expect(clampOverlayPosition(700, 550, 200, 100, 800, 600)).toEqual({ left: 592, top: 492 });
+    });
+    it('越出左上角钳到边距', () => {
+      expect(clampOverlayPosition(-20, -10, 200, 100, 800, 600)).toEqual({ left: 8, top: 8 });
+    });
   });
 
   describe('snippetView（spans=text 相对；窗口=首 span ±120）', () => {

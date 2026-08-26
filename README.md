@@ -58,6 +58,22 @@ The repository commits the required `lib/` artifacts, so these installs do not a
 
 Open the actual URL printed after `dsh web:` in the startup output (default `http://127.0.0.1:3080`).
 
+### Updates
+
+DeepSeek Harness does **not** silently push plugin updates onto machines that already installed this package. A new GitHub release is not installed until the profile fetches it.
+
+If you installed with `github:the-thinker0/dsh-memory-search-plus`, pull the latest commit and restart Web (or your existing `dsh-tunnel` / gateway):
+
+```sh
+dsh plugin --profile web add github:the-thinker0/dsh-memory-search-plus
+```
+
+`dsh plugin` forwards to pnpm in the profile directory, so `dsh plugin --profile web update dsh-memory-search-plus` also works when that subcommand is available. After the Host half changes, restart the process that loads plugins; a browser refresh is enough only for the Web client.
+
+A `file:` / `link:` local checkout does not follow GitHub. Pull that clone yourself, then re-add or restart as you already do for development.
+
+Optional: community tools such as [dsh-market](https://github.com/dsh-market/dsh-market) or [dsh-update-copilot](https://github.com/hezhongtang/dsh-update-copilot) can check GitHub HEAD against the pinned lockfile commit and run the same `dsh plugin add` for you. They still require an explicit click; nothing is auto-installed in the background.
+
 Remove the plugin with:
 
 ```sh
@@ -89,7 +105,7 @@ Everything is local: session events are read from local DSH storage into a bound
 
 ## Status
 
-This is a community project, not an official DeepSeek release. Current compatibility target: DeepSeek Harness `0.1.1-rc.2`.
+**v1.0.0.** This is a community project, not an official DeepSeek release. Current compatibility target: DeepSeek Harness `0.1.1-rc.2`.
 
 ## Feedback
 

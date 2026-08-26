@@ -58,6 +58,22 @@ dsh plugin --profile web add ./
 
 启动输出会打印 `dsh web:` 后的实际 URL（默认 `http://127.0.0.1:3080`）。
 
+### 更新
+
+DeepSeek Harness **不会**把新版本静默推到已经装过本插件的机器上。GitHub 发了 release 之后，要等各 profile 自己再拉一次。
+
+如果当初是 `github:the-thinker0/dsh-memory-search-plus` 安装的，重新执行下面的命令会取到最新提交，然后重启 Web（或已有的 `dsh-tunnel` / 网关）：
+
+```sh
+dsh plugin --profile web add github:the-thinker0/dsh-memory-search-plus
+```
+
+`dsh plugin` 会转发给 profile 目录里的 pnpm，因此在支持该子命令时也可以用 `dsh plugin --profile web update dsh-memory-search-plus`。Host 半边变更后必须重启加载插件的进程；只有 Web 客户端变了时刷新浏览器即可。
+
+`file:` / `link:` 本地目录不会跟着 GitHub 走。开发安装请自己 pull，再按原方式重装或重启。
+
+可选：社区工具如 [dsh-market](https://github.com/dsh-market/dsh-market)、[dsh-update-copilot](https://github.com/hezhongtang/dsh-update-copilot) 能对比 lockfile 里钉住的 commit 与 GitHub HEAD，并代你执行同样的 `dsh plugin add`。那也是用户点一下才更新，不会后台自动安装。
+
 卸载插件：
 
 ```sh
@@ -89,7 +105,7 @@ pnpm run check   # typecheck + build（tsdown）+ pack 预检
 
 ## 状态
 
-社区项目，非 DeepSeek 官方发布。当前兼容目标：DeepSeek Harness `0.1.1-rc.2`。
+**v1.0.0。** 社区项目，非 DeepSeek 官方发布。当前兼容目标：DeepSeek Harness `0.1.1-rc.2`。
 
 ## 反馈
 
