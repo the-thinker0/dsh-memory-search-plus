@@ -634,6 +634,20 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
         /* 已关闭 */
       }
     },
+    /** FTS5 段合并 + WAL 截断：压实 token 段并回收 sidecar，主文件 free pages
+     * 留给 SQLite 复用（不做 VACUUM 全库重写，避免百 MB 级重建后再阻塞主线程）。 */
+    optimize(): void {
+      try {
+        db.exec("INSERT INTO ftsevents(ftsevents) VALUES('optimize')")
+      } catch {
+        /* optimize 失败不致命 */
+      }
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      } catch {
+        /* checkpoint 失败不致命 */
+      }
+    },
     sessionState(sessionId: string): SessionStateRow | undefined {
       return readState(sessionId)
     },
@@ -817,6 +831,9 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
     close(): void {
       docs.clear()
       state.clear()
+    },
+    optimize(): void {
+      /* 内存降级无可回收磁盘空间 */
     },
     sessionState(sessionId: string): SessionStateRow | undefined {
       return state.get(sessionId)

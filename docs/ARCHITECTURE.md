@@ -260,7 +260,7 @@ LIMIT 300;
 
 ### 5.3 text 截断与偏移一致性（**契约**）
 
-- 单条入库 text 最多保留前 `MAX_INDEX_TEXT_CHARS = 1,000,000` 字符，防止异常工具输出无界占用 CPU/内存/磁盘；响应中 `text` 再截断为前 `MAX_TEXT_CHARS = 4000` 字符：`textRes = text.slice(0, 4000)`。
+- 单条入库 text 最多保留前 `MAX_INDEX_TEXT_CHARS = 8,192` 字符，防止异常工具输出无界占用 CPU/内存/磁盘；响应中 `text` 再截断为前 `MAX_TEXT_CHARS = 4000` 字符：`textRes = text.slice(0, 4000)`。
 - **spans 一律相对 `textRes`（截断后）计算**（QA 测试契约：`h.text.slice(s, e)` 即匹配串；`h.text.length ≤ 4000`）。
 - 阶段 2 校验在入库的有界全文本上执行（不因响应截断丢命中）；匹配完全落在 4000 之后时该命中保留但 spans 为空、matchCount=0。
 

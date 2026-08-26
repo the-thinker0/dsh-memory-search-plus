@@ -121,6 +121,8 @@ export interface SearchIndex {
    * every reconcile pass. */
   advanceSessionWatermark(sessionId: string, maxSeq: number): void
   listSessionIds(): string[]
+  /** FTS segment merge + WAL checkpoint; memory fallback is a no-op. */
+  optimize(): void
 }
 
 /** One raw session log event (shape of session.jsonl.zstd decompressed). */
@@ -202,11 +204,11 @@ export function isSubagentSession(session: unknown): boolean {
 export const MAX_TEXT = 4000
 /** Bound hostile/accidental paste-sized queries before Intl.Segmenter/FTS. */
 export const MAX_QUERY_CHARS = 1024
-/** Stored per-doc text cap. Snippets only need 4000 chars; FTS tokenize uses
- * the first 8192. Keeping 1M-char blobs in SQLite was a rebuild stall. */
-export const MAX_INDEX_TEXT_CHARS = 16_384
+/** Stored per-doc text cap. Kept tight so long tool/terminal dumps cannot
+ * balloon the FTS row; snippet rendering only needs ~4000 chars. */
+export const MAX_INDEX_TEXT_CHARS = 8_192
 /** FTS tokenize input cap. CJK singles + bigrams are O(n) unique tokens. */
-export const MAX_FTS_SOURCE_CHARS = 8_192
+export const MAX_FTS_SOURCE_CHARS = 4_096
 export const SNIPPET_RADIUS = 120
 /** FTS candidate cap. Must be ≥ MAX_SEARCH_LIMIT so older time-sorted hits
  * are not dropped by bm25's top-N before we sort by time. */

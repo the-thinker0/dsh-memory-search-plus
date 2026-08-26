@@ -701,6 +701,15 @@ class MemorySearchRemoteService extends TypertRemoteService {
         `[memory-search] 全量索引${built && consistent ? '完成' : '部分完成'}: ` +
           `${status.indexedDocs} 条文档 / ${status.indexedSessions} 个会话`,
       )
+      if (!this.closed) {
+        try {
+          this.index.optimize()
+        } catch (error) {
+          console.warn(
+            `[memory-search] 索引瘦身失败: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
       return built && consistent
     } finally {
       this.rebuildProgress = null

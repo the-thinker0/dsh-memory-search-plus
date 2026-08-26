@@ -199,6 +199,26 @@ describe.skipIf(skip)('robustness and drift guards', () => {
     expect(requires('malformed')).toBe(false)
   })
 
+  it('optimize() 段合并 + WAL 截断，sqlite 与内存降级都不抛', async () => {
+    const sqliteIdx = create()
+    await sqliteIdx.upsertRecords([record(1, 'optimize-guard')])
+    expect(() => sqliteIdx.optimize()).not.toThrow()
+    sqliteIdx.close()
+
+    const memoryIdx = create({ sqliteModule: null, warn: () => {} })
+    await memoryIdx.upsertRecords([record(1, 'optimize-guard')])
+    expect(() => memoryIdx.optimize()).not.toThrow()
+    memoryIdx.close()
+  })
+
+  it('长文本按 8_192 入库截断，9k 字符正文不整行落盘', async () => {
+    const idx = create()
+    const longText = `prefix ${'x'.repeat(9_000)} suffix`
+    await idx.upsertRecords([record(1, longText)])
+    expect(idx.search('prefix').hits).toHaveLength(1)
+    expect(idx.search('suffix').hits).toHaveLength(0)
+  })
+
   it('fork 会话带 parentSession 不是子代理；只认 origin=subagent', () => {
     const isSubagent = types.mod!.isSubagentSession as (session: unknown) => boolean
     expect(isSubagent({
