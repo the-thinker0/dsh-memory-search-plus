@@ -114,6 +114,22 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
     });
   });
 
+  it('buildIndexRecordsFromEvents 保留提前截断标记供结果展示', () => {
+    const fn = loaded.mod!.buildIndexRecordsFromEvents as (id: string, events: any[]) => any[];
+    const records = fn('ses-long', [{
+      type: 'user/message', seq: 1, time: 10,
+      data: {
+        id: 'long', source: { kind: 'user' },
+        content: [{ type: 'text', text: `prefix ${'x'.repeat(9_000)} suffix` }],
+      },
+    }]);
+    expect(records).toHaveLength(1);
+    expect(records[0].text.length).toBeLessThanOrEqual(8_192);
+    expect(records[0].text).toContain('prefix');
+    expect(records[0].text).toContain('suffix');
+    expect(records[0].textTruncated).toBe(true);
+  });
+
   it('注入上下文（user/message 且 source.kind!==user）不进入索引', () => {
     const extract = loaded.mod!.extractSessionEventText as (e: any) => string;
     const build = loaded.mod!.buildIndexRecordsFromEvents as (id: string, events: any[]) => any[];

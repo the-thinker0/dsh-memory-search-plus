@@ -53,7 +53,7 @@ function greedySpans(haystack: string, needle: string): Array<[number, number]> 
  * punctuation as a separator, matching the tokenizer/FTS behavior for input
  * such as `search, chat`. A CJK run stays intact so highlights remain useful
  * phrases rather than a pile of overlapping single-character ranges. */
-function displayTerms(query: string): string[] {
+export function literalSearchTerms(query: string): string[] {
   return [...query.toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)]
     .map((match) => match[0])
     .filter((term) => term.length > 0)
@@ -73,7 +73,7 @@ export function computeSpans(text: string, query: string): Array<[number, number
   if (q.length === 0) return []
   const primary = greedySpans(lower, q.toLowerCase())
   if (primary.length > 0) return primary
-  const tokens = displayTerms(q)
+  const tokens = literalSearchTerms(q)
   if (tokens.length === 0) return []
   const out: Array<[number, number]> = []
   for (const token of tokens) {
@@ -142,11 +142,19 @@ export function typeMatchesRole(type: string, role: SearchRoleFilter): boolean {
 }
 
 /**
- * 从一条索引记录组装命中（阶段 2 结果）：text 截断 ≤4000、spans 为 text
+ * 从一条索引记录组装命中（阶段 2 结果）：text 截断 ≤8192、spans 为 text
  * 相对偏移、snippet 由 buildSnippet 生成、matchCount = 合并后 span 数。
  */
 export function composeHit(
-  record: { sessionId: string; seq: number; type: string; time: number; anchorKey: string | null; text: string },
+  record: {
+    sessionId: string
+    seq: number
+    type: string
+    time: number
+    anchorKey: string | null
+    text: string
+    textTruncated?: boolean
+  },
   query: string,
 ): SearchHit {
   const text = record.text.length > MAX_TEXT ? record.text.slice(0, MAX_TEXT) : record.text
@@ -163,5 +171,6 @@ export function composeHit(
     snippet: buildSnippet(text, spans).snippet,
     spans,
     matchCount: spans.length,
+    textTruncated: record.textTruncated === true,
   }
 }

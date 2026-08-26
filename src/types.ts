@@ -21,6 +21,8 @@ export interface IndexRecord {
    * locatable (todo/write, turn/end, …) — such docs are searchable but the
    * client renders them non-jumpable. */
   anchorKey: string | null
+  /** Internal/search-cache representation flag. Callers may omit it. */
+  textTruncated?: boolean
 }
 
 /** One search hit as returned by `memory-search/search`. */
@@ -34,7 +36,7 @@ export interface SearchHit {
   /** Event time in epoch milliseconds. */
   time: number
   anchorKey: string | null
-  /** Original extracted text, truncated to ≤ 4000 chars. */
+  /** Searchable preview text, truncated to ≤ 8192 chars. */
   text: string
   /** Preview window centered on the first match (buildSnippet). */
   snippet: string
@@ -42,6 +44,9 @@ export interface SearchHit {
    * (already merged; `matchCount === spans.length`). */
   spans: Array<[number, number]>
   matchCount: number
+  /** The searchable preview omits part of the original event. The source
+   * session remains authoritative and can still be opened through anchorKey. */
+  textTruncated: boolean
 }
 
 export type SurfaceFilter = Surface | 'all'
@@ -74,6 +79,14 @@ export interface IndexStatus {
   indexedDocs: number
   building: boolean
   degraded: boolean
+  /** Physical main database + WAL/SHM bytes when file-backed. */
+  storageBytes?: number
+  /** Configured logical index budget. `null` means explicitly unlimited. */
+  storageLimitBytes?: number | null
+  /** Number of oldest derived documents evicted to respect the budget. */
+  prunedDocs?: number
+  /** Oldest event still searchable after budget enforcement. */
+  coverageSince?: number | null
 }
 
 /** 每个会话的持久索引状态（session_state 行；ADR-3/H2 状态机）。 */
@@ -123,6 +136,10 @@ export interface SearchIndex {
   listSessionIds(): string[]
   /** FTS segment merge + WAL checkpoint; memory fallback is a no-op. */
   optimize(): void
+  /** Generation snapshot around cooperative multi-transaction writes. Search
+   * cache invalidation is deferred until the outer batch finishes. */
+  beginBatch(): void
+  endBatch(): void
 }
 
 /** One raw session log event (shape of session.jsonl.zstd decompressed). */
@@ -201,20 +218,28 @@ export function isSubagentSession(session: unknown): boolean {
   return isSubagentOrigin(rec.origin) || isSubagentOrigin(rec.header?.origin)
 }
 
-export const MAX_TEXT = 4000
+export const MAX_TEXT = 8_192
 /** Bound hostile/accidental paste-sized queries before Intl.Segmenter/FTS. */
 export const MAX_QUERY_CHARS = 1024
-/** Stored per-doc text cap. Kept tight so long tool/terminal dumps cannot
- * balloon the FTS row; snippet rendering only needs ~4000 chars. */
+/** Stored user/assistant preview cap. Tool payloads use the tighter cap below. */
 export const MAX_INDEX_TEXT_CHARS = 8_192
+/** Tool/diagnostic payloads dominate chat-index growth. Keep a balanced
+ * head/tail preview so commands and terminal errors remain searchable. */
+export const MAX_TOOL_INDEX_TEXT_CHARS = 4_096
 /** FTS tokenize input cap. CJK singles + bigrams are O(n) unique tokens. */
-export const MAX_FTS_SOURCE_CHARS = 4_096
+export const MAX_FTS_SOURCE_CHARS = MAX_INDEX_TEXT_CHARS
 export const SNIPPET_RADIUS = 120
 /** FTS candidate cap. Must be ≥ MAX_SEARCH_LIMIT so older time-sorted hits
  * are not dropped by bm25's top-N before we sort by time. */
-export const RECALL_LIMIT = 10_000
-export const DEFAULT_SEARCH_LIMIT = 10_000
-export const SCHEMA_VERSION = 2
+export const RECALL_LIMIT = 2_048
+export const INITIAL_RECALL_LIMIT = 128
+export const SEARCH_TIME_BUDGET_MS = 100
+export const DEFAULT_SEARCH_LIMIT = 100
+export const SCHEMA_VERSION = 3
 export const DEFAULT_REINDEX_CONCURRENCY = 8
 export const MAX_REINDEX_CONCURRENCY = 16
-export const MAX_SEARCH_LIMIT = 10_000
+export const MAX_SEARCH_LIMIT = 200
+/** Bounded by default because this database is a rebuildable derivative, not
+ * the conversation source of truth. Set DSH_MEMORY_SEARCH_MAX_INDEX_MB=0 to
+ * opt into an unlimited index. */
+export const DEFAULT_MAX_INDEX_BYTES = 1_073_741_824

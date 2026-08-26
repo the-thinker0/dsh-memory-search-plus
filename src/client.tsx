@@ -38,6 +38,7 @@ const zh = {
   'panel.count': '{n} 条结果',
   'panel.truncated': '结果已截断',
   'panel.matches': '{n} 处匹配',
+  'panel.textTruncated': '索引预览',
   'panel.hint': '输入关键词开始搜索',
   'panel.indexing': '索引初始化中…',
   'panel.degraded': '索引降级中（内存模式，仅索引已加载会话）',
@@ -55,7 +56,7 @@ const zh = {
   'panel.notLocatable': '该消息不支持精准定位',
   'toast.sessionUnavailable': '目标会话不可用',
   'settings.title': '聊天记录搜索',
-  'settings.hint': '本地 SQLite FTS5 全量索引：跨会话全文搜索聊天记录，支持中英文分词、精准消息定位。数据仅保存在本地。',
+  'settings.hint': '本地 SQLite FTS5 有界索引：正文采用紧凑预览，超出容量时只淘汰最旧索引，原始会话不会被删除。',
   'settings.statusReady': '已索引 {sessions} 个会话 · {messages} 条消息',
   'settings.statusSessions': '已索引 {sessions} 个会话',
   'settings.statusReadyNa': '索引就绪',
@@ -69,6 +70,9 @@ const zh = {
   'settings.reindexRunning': '索引重建已在进行中',
   'settings.statusRebuildingProgress': '重建中 {current}/{total} 个会话 · {messages} 条消息',
   'settings.statusRebuildingCounts': '重建中… 已索引 {sessions} 个会话 · {messages} 条消息',
+  'settings.storage': '索引磁盘 {used} MiB · 逻辑预算 {limit} MiB',
+  'settings.coverageSince': '覆盖自 {date}',
+  'settings.pruned': '已淘汰 {n} 条旧索引',
 } as const
 
 const en = {
@@ -82,6 +86,7 @@ const en = {
   'panel.count': '{n} results',
   'panel.truncated': 'truncated',
   'panel.matches': '{n} matches',
+  'panel.textTruncated': 'index preview',
   'panel.hint': 'Type to search',
   'panel.indexing': 'Index initializing…',
   'panel.degraded': 'Index degraded (in-memory mode, loaded sessions only)',
@@ -99,7 +104,7 @@ const en = {
   'panel.notLocatable': 'This message cannot be located precisely',
   'toast.sessionUnavailable': 'The target session is unavailable',
   'settings.title': 'Chat History Search',
-  'settings.hint': 'Local SQLite FTS5 full index: search chat history across sessions with CJK/English tokenization and precise message location. Data stays on this machine.',
+  'settings.hint': 'Local bounded SQLite FTS5 index. Compact previews are stored; only the oldest derived index entries are evicted at the budget, never source conversations.',
   'settings.statusReady': '{sessions} sessions · {messages} messages indexed',
   'settings.statusSessions': '{sessions} sessions indexed',
   'settings.statusReadyNa': 'Index ready',
@@ -113,6 +118,9 @@ const en = {
   'settings.reindexRunning': 'A rebuild is already running',
   'settings.statusRebuildingProgress': 'Rebuilding {current}/{total} sessions · {messages} messages',
   'settings.statusRebuildingCounts': 'Rebuilding… {sessions} sessions · {messages} messages indexed',
+  'settings.storage': 'Index disk {used} MiB · logical budget {limit} MiB',
+  'settings.coverageSince': 'coverage since {date}',
+  'settings.pruned': '{n} old index entries evicted',
 } as const
 
 /**

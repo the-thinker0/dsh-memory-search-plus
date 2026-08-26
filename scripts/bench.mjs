@@ -153,8 +153,8 @@ function referenceBuild(rows, db) {
 }
 
 /**
- * 变体 A（改进前）：SQL 侧 ORDER BY surface=current→time DESC→seq DESC（对全匹配集排序）。
- * 变体 B（改进后）：SQL 仅 MATCH + LIMIT 300（有界候选窗），JS 侧对 ≤300 候选排序。
+ * 旧 v2 变体 A：SQL 侧 ORDER BY surface=current→time DESC→seq DESC（对全匹配集排序）。
+ * 旧 v2 变体 B：SQL 仅 MATCH + LIMIT 300（有界候选窗），JS 侧对 ≤300 候选排序。
  * 注意：SQLite 未显式 ORDER BY 时不保证全局相关性/时间序；B 只保证候选窗内排序。
  */
 function referenceSearchSql(db, q) {
@@ -183,7 +183,7 @@ function referenceSearchJs(db, q) {
 }
 
 function verifyPhase2(row, q) {
-  const lower = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const lower = [...q.toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)].map((match) => match[0]);
   return row.filter((r) => lower.every((t) => r.text.toLowerCase().includes(t))).length;
 }
 
@@ -256,7 +256,10 @@ async function main() {
     const lat = [];
     let miss = 0;
     for (let i = 0; i < QUERIES; i++) {
-      const q = round.queries[i % round.queries.length];
+      // Punctuation does not change tokens/semantics, but creates a distinct
+      // normalized cache key so the table reports cold-query cost rather than
+      // mostly measuring the 64-entry LRU.
+      const q = `${'!'.repeat(i + 1)}${round.queries[i % round.queries.length]}`;
       const t0 = performance.now();
       const n = await fn(q);
       lat.push(performance.now() - t0);
@@ -280,7 +283,7 @@ async function main() {
     table.push(entry);
   }
 
-  console.log('\n查询延迟（ms；hits=0 为未命中；参考列 = 参考实现 ' + (hasReference ? 'A=SQL ORDER BY / B=JS 排序' : '--impl 真实实现（JS 序）') + '）');
+  console.log('\n冷查询延迟（ms；以等价标点变体绕过 LRU；hits=0 为未命中；参考列 = 参考实现 ' + (hasReference ? 'A=SQL ORDER BY / B=JS 排序' : '--impl 真实实现') + '）');
   console.log('──────────────────────────────────────────────────────────────');
   if (hasReference) {
     console.log('组别               实测p50  实测p95  参考A p95  参考B p95  未命中');

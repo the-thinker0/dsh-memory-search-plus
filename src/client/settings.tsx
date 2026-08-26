@@ -143,6 +143,17 @@ export function SearchSettings({ t, remote }: SettingsProps) {
     return t('settings.statusReadyNa')
   }
 
+  const storageLine = (): string | null => {
+    if (phase.kind !== 'status') return null
+    const { storageBytes, storageLimitBytes, prunedDocs, coverageSince } = phase.status
+    if (storageBytes === null && storageLimitBytes === null) return null
+    const used = ((storageBytes ?? 0) / 1048576).toFixed(1)
+    const limit = storageLimitBytes === null ? '∞' : (storageLimitBytes / 1048576).toFixed(0)
+    const coverage = coverageSince === null ? '' : ` · ${t('settings.coverageSince', { date: new Date(coverageSince).toLocaleDateString() })}`
+    const pruned = prunedDocs > 0 ? ` · ${t('settings.pruned', { n: prunedDocs })}` : ''
+    return `${t('settings.storage', { used, limit })}${coverage}${pruned}`
+  }
+
   const phaseClass = phase.kind === 'status' ? phase.status.phase : phase.kind
   const progress = phase.kind === 'status'
     && typeof phase.status.rebuildTotal === 'number'
@@ -161,6 +172,7 @@ export function SearchSettings({ t, remote }: SettingsProps) {
           {busy ? t('settings.rebuilding') : t('settings.rebuild')}
         </button>
       </div>
+      {storageLine() !== null ? <p className="msp-settings-notice">{storageLine()}</p> : null}
       {progress !== null ? (
         <div className="msp-settings-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
           <span style={{ width: `${progress}%` }} />

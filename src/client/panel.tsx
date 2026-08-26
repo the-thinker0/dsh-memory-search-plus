@@ -204,7 +204,8 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
   const [state, setState] = useState<SearchState>({ kind: 'idle' })
   const [status, setStatus] = useState<IndexStatus>({
     phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
-    rebuildCurrent: null, rebuildTotal: null,
+    rebuildCurrent: null, rebuildTotal: null, storageBytes: null,
+    storageLimitBytes: null, prunedDocs: 0, coverageSince: null,
   })
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('user')
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -284,7 +285,8 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
       } catch {
         if (alive) setStatus({
           phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
-          rebuildCurrent: null, rebuildTotal: null,
+          rebuildCurrent: null, rebuildTotal: null, storageBytes: null,
+          storageLimitBytes: null, prunedDocs: 0, coverageSince: null,
         })
       } finally {
         inFlight = false
@@ -476,6 +478,9 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
                       <span className="msp-hit-time">{absoluteTime(hit.time)}</span>
                       {hit.matchCount > 1 ? (
                         <span className="msp-hit-matches">{t('panel.matches', { n: hit.matchCount })}</span>
+                      ) : null}
+                      {hit.textTruncated ? (
+                        <span className="msp-hit-truncated">{t('panel.textTruncated')}</span>
                       ) : null}
                     </span>
                   </>

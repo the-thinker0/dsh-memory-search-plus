@@ -28,13 +28,13 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { createSearchIndex } from './indexer.ts'
+import { createSearchIndex, upsertRecordsCooperatively } from './indexer.ts'
+import { boundIndexText } from './index-text.ts'
 import { anchorKeyFor, buildIndexRecordsFromEvents, extractSessionEventText, isHumanUserMessage } from './extract.ts'
 import { parseSearchRole } from './search.ts'
 import {
   DEFAULT_REINDEX_CONCURRENCY,
   DEFAULT_SEARCH_LIMIT,
-  MAX_INDEX_TEXT_CHARS,
   MAX_REINDEX_CONCURRENCY,
   MAX_QUERY_CHARS,
   MAX_SEARCH_LIMIT,
@@ -55,9 +55,10 @@ export const name = 'memory-search'
 export const inject: readonly string[] = []
 
 // 供基准脚本（scripts/bench.mjs --impl lib/index.js）直接驱动真实实现。
-export { createSearchIndex } from './indexer.ts'
+export { createSearchIndex, upsertRecordsCooperatively } from './indexer.ts'
 
 const RECONCILE_INTERVAL_MS = 5 * 60_000
+const MAINTENANCE_INTERVAL_MS = 30 * 60_000
 const SERVICE_PROBE_INTERVAL_MS = 30_000
 const DEBOUNCE_MS = 300
 const RECONCILE_BATCH = 20
@@ -201,6 +202,7 @@ function titleProbeHits(ids: Iterable<string>): SearchHit[] {
       snippet: '',
       spans: [],
       matchCount: 0,
+      textTruncated: false,
     })
   }
   return hits
@@ -334,6 +336,16 @@ class MemorySearchRemoteService extends TypertRemoteService {
         this.runBackground('reconcile', () => this.reconcile())
       }, RECONCILE_INTERVAL_MS)
       disposers.push(() => clearInterval(reconcileTimer))
+
+      const maintenanceTimer = setInterval(() => {
+        if (this.closed || this.building || this.rebuildingAll) return
+        try {
+          this.index.optimize()
+        } catch (error) {
+          console.warn(`[memory-search] 空闲维护失败: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }, MAINTENANCE_INTERVAL_MS)
+      disposers.push(() => clearInterval(maintenanceTimer))
 
       const probeTimer = setInterval(() => {
         if (this.servicesReady() && !this.started) {
@@ -565,7 +577,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
         if (this.disposedSessions.has(sessionId)) return true
         if (this.closed) return false
         const { records, maxSeq } = collected
-        await this.index.upsertRecords(records, [sessionId])
+        await upsertRecordsCooperatively(this.index, records, [sessionId])
         if (this.disposedSessions.has(sessionId)) {
           // Handles asynchronous SearchIndex implementations too: disposal
           // may have happened after the delete but before the upsert resolved.
@@ -594,7 +606,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
       return false
     } finally {
       this.rebuildingSessions.delete(sessionId)
-      if (!this.closed && !this.disposedSessions.has(sessionId)) this.flushPending()
+      if (!this.closed && !this.disposedSessions.has(sessionId)) await this.flushPending()
     }
   }
 
@@ -747,17 +759,18 @@ class MemorySearchRemoteService extends TypertRemoteService {
     }
     const text = extractSessionEventText(event)
     if (text.length > 0) {
-      const boundedText = text.length > MAX_INDEX_TEXT_CHARS ? text.slice(0, MAX_INDEX_TEXT_CHARS) : text
+      const boundedText = boundIndexText(text, event.type)
       bucket.records.push({
         sessionId,
         seq,
         type: event.type,
         time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now(),
         surface: 'current',
-        text: boundedText,
+        text: boundedText.text,
+        textTruncated: boundedText.truncated,
         anchorKey: anchorKeyFor(event),
       })
-      bucket.textChars += boundedText.length
+      bucket.textChars += boundedText.text.length
     }
     if (
       bucket.records.length > MAX_PENDING_RECORDS_PER_SESSION ||
@@ -772,19 +785,19 @@ class MemorySearchRemoteService extends TypertRemoteService {
     if (this.flushTimer === null) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null
-        this.flushPending()
+        this.runBackground('flush pending', () => this.flushPending())
       }, DEBOUNCE_MS)
     }
   }
 
-  private flushPending(): void {
+  private async flushPending(): Promise<void> {
     if (this.closed) return
     for (const [sessionId, batch] of this.pendingEvents) {
       // 重建中的会话先留在队列：deleteAll 会抹掉这期间 flush 的增量。
       if (this.rebuildingSessions.has(sessionId)) continue
       this.pendingEvents.delete(sessionId)
       try {
-        if (batch.records.length > 0) this.index.upsertRecords(batch.records)
+        if (batch.records.length > 0) await upsertRecordsCooperatively(this.index, batch.records)
         this.index.advanceSessionWatermark(sessionId, batch.maxSeq)
       } catch (error) {
         this.index.markSessionDirty(sessionId)
@@ -1008,7 +1021,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
           let writeSucceeded = true
           if (records.length > 0) {
             try {
-              this.index.upsertRecords(records)
+              await upsertRecordsCooperatively(this.index, records)
             } catch {
               writeSucceeded = false
               complete = false
@@ -1090,6 +1103,10 @@ class MemorySearchRemoteService extends TypertRemoteService {
         indexedDocs: status.indexedDocs,
         building: this.building || this.rebuildingAll || status.building,
         degraded: status.degraded,
+        storageBytes: status.storageBytes ?? null,
+        storageLimitBytes: status.storageLimitBytes ?? null,
+        prunedDocs: status.prunedDocs ?? 0,
+        coverageSince: status.coverageSince ?? null,
         rebuildCurrent: this.rebuildProgress?.current ?? null,
         rebuildTotal: this.rebuildProgress?.total ?? null,
       }

@@ -96,6 +96,15 @@ describe.skipIf(skip)('robustness and drift guards', () => {
   it.each([
     ['sqlite', {}],
     ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: literal refinement rejects reordered CJK bigram false positives', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([record(1, '甲乙在前，乙丙在后')])
+    expect(idx.search('甲乙丙').hits).toHaveLength(0)
+  })
+
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
   ])('%s: invalid batch is rejected before any partial mutation', async (_name, options) => {
     const idx = create(options)
     await idx.upsertRecords([record(1, 'stable')])
@@ -129,7 +138,26 @@ describe.skipIf(skip)('robustness and drift guards', () => {
     expect(warnings.some((message) => message.includes('坏库已备份'))).toBe(true)
   })
 
-  it('an incompatible v2 event_keys table is detected before statement preparation', () => {
+  it('a future schema is never moved or overwritten by an older plugin', () => {
+    const dbPath = pathFor()
+    const future = new DatabaseSync(dbPath)
+    future.exec('PRAGMA user_version=99')
+    future.close()
+    const warnings: string[] = []
+    const idx = (indexer.mod!.createSearchIndex as any)({
+      dbPath,
+      warn: (message: string) => warnings.push(message),
+    }) as any
+    open.push(idx)
+    expect(idx.degraded).toBe(true)
+    expect(readdirSync(dirname(dbPath)).some((name) => /^index\.db\.bak-\d+$/.test(name))).toBe(false)
+    const unchanged = new DatabaseSync(dbPath)
+    expect(unchanged.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 99 })
+    unchanged.close()
+    expect(warnings.some((message) => message.includes('未修改数据库'))).toBe(true)
+  })
+
+  it('v3 migration no longer depends on a damaged legacy event_keys helper', () => {
     const dbPath = pathFor()
     const broken = new DatabaseSync(dbPath)
     broken.exec('CREATE VIRTUAL TABLE ftsevents USING fts5(tokens, text UNINDEXED, session_id UNINDEXED, seq UNINDEXED, type UNINDEXED, time UNINDEXED, surface UNINDEXED, anchor_key UNINDEXED)')
@@ -142,7 +170,11 @@ describe.skipIf(skip)('robustness and drift guards', () => {
     const idx = (indexer.mod!.createSearchIndex as any)({ dbPath, warn: () => {} }) as any
     open.push(idx)
     expect(idx.degraded).toBe(false)
-    expect(readdirSync(dirname(dbPath)).some((name) => /^index\.db\.bak-\d+$/.test(name))).toBe(true)
+    expect(readdirSync(dirname(dbPath)).some((name) => /^index\.db\.bak-\d+$/.test(name))).toBe(false)
+    const check = new DatabaseSync(dbPath)
+    expect(check.prepare("SELECT 1 FROM sqlite_master WHERE name='event_keys'").get()).toBeUndefined()
+    expect(check.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 3 })
+    check.close()
   })
 
   it('v1 database migrates its rowid map and remains deletable/searchable', async () => {
@@ -160,6 +192,11 @@ describe.skipIf(skip)('robustness and drift guards', () => {
     const idx = (indexer.mod!.createSearchIndex as any)({ dbPath }) as any
     open.push(idx)
     expect(idx.search('legacy').hits).toHaveLength(1)
+    const migrated = new DatabaseSync(dbPath)
+    expect(migrated.prepare('PRAGMA auto_vacuum').get()).toMatchObject({ auto_vacuum: 2 })
+    expect(migrated.prepare("SELECT value FROM meta WHERE key='migration_vacuum_pending'").get())
+      .toMatchObject({ value: '0' })
+    migrated.close()
     idx.removeSession('legacy-session')
     expect(idx.status()).toMatchObject({ indexedSessions: 0, indexedDocs: 0 })
   })
@@ -211,12 +248,82 @@ describe.skipIf(skip)('robustness and drift guards', () => {
     memoryIdx.close()
   })
 
-  it('长文本按 8_192 入库截断，9k 字符正文不整行落盘', async () => {
+  it('长文本按头尾预算入库：尾部错误仍可查，中段被省略且结果透明标记', async () => {
     const idx = create()
-    const longText = `prefix ${'x'.repeat(9_000)} suffix`
+    const longText = `prefix ${'x'.repeat(4_300)} middleunique ${'x'.repeat(4_300)} suffix`
     await idx.upsertRecords([record(1, longText)])
     expect(idx.search('prefix').hits).toHaveLength(1)
-    expect(idx.search('suffix').hits).toHaveLength(0)
+    const tail = idx.search('suffix')
+    expect(tail.hits).toHaveLength(1)
+    expect(tail.hits[0].textTruncated).toBe(true)
+    expect(idx.search('middleunique').hits).toHaveLength(0)
+  })
+
+  it('schema v3 separates contentless FTS postings from stored documents', async () => {
+    const dbPath = pathFor()
+    const idx = (indexer.mod!.createSearchIndex as any)({ dbPath }) as any
+    await idx.upsertRecords([record(1, 'schema-v3 searchable')])
+    idx.close()
+    const db = new DatabaseSync(dbPath)
+    const ftsSql = String(db.prepare("SELECT sql FROM sqlite_master WHERE name='ftsevents'").get()?.sql ?? '').toLowerCase()
+    expect(ftsSql).toContain("content=''")
+    expect(ftsSql).toContain('contentless_delete=1')
+    expect(ftsSql).toContain('detail=none')
+    expect(db.prepare('SELECT text,text_truncated FROM docs').get()).toMatchObject({
+      text: 'schema-v3 searchable', text_truncated: 0,
+    })
+    expect(db.prepare('SELECT tokens FROM ftsevents').get()?.tokens).toBeNull()
+    expect(db.prepare('PRAGMA auto_vacuum').get()).toMatchObject({ auto_vacuum: 2 })
+    db.close()
+  })
+
+  it('logical storage budget evicts oldest derived rows without deleting session watermarks', async () => {
+    const idx = create({ maxIndexBytes: 40_000 })
+    const rows = Array.from({ length: 20 }, (_, i) => record(
+      i,
+      `marker-${i} ${'bounded payload '.repeat(360)}`,
+      'budget-session',
+    ))
+    await idx.upsertRecords(rows)
+    const status = idx.status()
+    expect(status.prunedDocs).toBeGreaterThan(0)
+    expect(status.indexedDocs).toBeLessThan(rows.length)
+    expect(status.storageLimitBytes).toBe(40_000)
+    expect(idx.search('marker 0').hits).toHaveLength(0)
+    expect(idx.search('marker 19').hits).toHaveLength(1)
+    expect(idx.sessionState('budget-session')?.maxSeq).toBe(19)
+  })
+
+  it('query cache is invalidated by writes', async () => {
+    const idx = create()
+    expect(idx.search('cachefresh').hits).toHaveLength(0)
+    await idx.upsertRecords([record(1, 'cachefresh')])
+    expect(idx.search('cachefresh').hits).toHaveLength(1)
+  })
+
+  it('cooperative micro-batch converges with a clean durable state', async () => {
+    const idx = create()
+    const cooperative = indexer.mod!.upsertRecordsCooperatively as (
+      index: any, records: any[], rebuildIds: string[], batchSize: number,
+    ) => Promise<void>
+    const rows = Array.from({ length: 600 }, (_, i) => record(i, `cooperative-${i}`, 'cooperative-session'))
+    await cooperative(idx, rows, ['cooperative-session'], 64)
+    expect(idx.status().indexedDocs).toBe(600)
+    expect(idx.sessionState('cooperative-session')).toMatchObject({ maxSeq: 599, docs: 600, dirty: 0 })
+    expect(idx.search('cooperative 599').hits).toHaveLength(1)
+  })
+
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: a rebuild transaction preserves a pre-existing crash-recovery marker', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([record(1, 'old value', 'dirty-session')])
+    idx.markSessionDirty('dirty-session')
+    await idx.upsertRecords([record(2, 'new value', 'dirty-session')], ['dirty-session'])
+    expect(idx.sessionState('dirty-session')).toMatchObject({ dirty: 1, maxSeq: 2, docs: 1 })
+    idx.clearSessionDirty('dirty-session')
+    expect(idx.sessionState('dirty-session')).toMatchObject({ dirty: 0 })
   })
 
   it('fork 会话带 parentSession 不是子代理；只认 origin=subagent', () => {

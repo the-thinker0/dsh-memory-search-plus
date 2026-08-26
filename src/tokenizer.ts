@@ -31,7 +31,12 @@ const isCjkOnly = (word: string): boolean => {
 function collectTokens(input: string, includeCjkSingles: boolean): string[] {
   const seen = new Set<string>()
   const add = (token: string): void => {
-    if (token.length > 0) seen.add(token)
+    // FTS detail=none cannot evaluate multi-token phrases. A Segmenter may
+    // return `search_events` as one word-like segment even though unicode61
+    // splits it into two tokens; keeping the underscore would make the quoted
+    // query a phrase and silently lose recall. The run pass below adds both
+    // clean components.
+    if (token.length > 0 && /^[\p{L}\p{N}]+$/u.test(token)) seen.add(token)
   }
 
   // 1. Segmenter('zh') 词（小写化；纯 CJK 词交给单字/二元组规则，避免重复）

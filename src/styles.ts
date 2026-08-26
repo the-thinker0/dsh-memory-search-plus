@@ -236,6 +236,7 @@ export const STYLES = `
 .msp-hit-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
 .msp-hit-time { font-size: 10px; color: var(--dsw-alias-label-secondary, inherit); white-space: nowrap; }
 .msp-hit-matches { font-size: 10px; color: var(--dsw-alias-state-success-primary, #46a758); white-space: nowrap; }
+.msp-hit-truncated { font-size: 10px; color: var(--dsw-alias-label-secondary, inherit); white-space: nowrap; }
 
 /* ---------- in-conversation target flash + text marks ---------- */
 [data-mhsp-target] { border-radius: 8px; animation: msp-target 1.2s ease-out; }

@@ -222,7 +222,7 @@ describe.skipIf(skip)('search 集成 (indexer.search)', () => {
     expect(r.hits.some((h: { seq: number }) => h.seq === 0)).toBe(true);
   });
 
-  it('命中字段完整：text≤4000、snippet 含匹配、sessionTitle 非空、matchCount≥1', async () => {
+  it('命中字段完整：text≤8192、snippet 含匹配、sessionTitle 非空、matchCount≥1', async () => {
     const idx = await makeIndex();
     const r = await idx.search('聊天记录');
     for (const h of r.hits) {
@@ -231,7 +231,7 @@ describe.skipIf(skip)('search 集成 (indexer.search)', () => {
       expect(h.sessionTitle.length).toBeGreaterThan(0);
       expect(typeof h.seq).toBe('number');
       expect(typeof h.time).toBe('number');
-      expect(h.text.length).toBeLessThanOrEqual(4000);
+      expect(h.text.length).toBeLessThanOrEqual(8192);
       expect(Array.isArray(h.spans)).toBe(true);
       expect(typeof h.anchorKey === 'string' || h.anchorKey === null, `anchorKey=${String(h.anchorKey)}`).toBe(true);
       expect(h.matchCount).toBeGreaterThanOrEqual(1);

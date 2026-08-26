@@ -148,6 +148,11 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
       expect(h.spans).toEqual([[0, 2]]);            // [1] 长度不足、['a','b'] 非数字、[3,1] end<start 被过滤
       expect(h.snippet).toBe(h.text);               // snippet 缺省回退 text
       expect(h.matchCount).toBe(1);
+      expect(h.textTruncated).toBe(false);
+    });
+    it('正文截断标记透传', () => {
+      const r = normalizeSearch({ ok: true, hits: [{ ...valid, textTruncated: true }] });
+      expect(r.hits[0].textTruncated).toBe(true);
     });
   });
 
@@ -180,6 +185,13 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
       expect(r.phase).toBe('indexing');
       expect(r.rebuildCurrent).toBe(10);
       expect(r.rebuildTotal).toBe(114);
+    });
+    it('容量和覆盖状态归一', () => {
+      const r = normalizeStatus({
+        ready: true, building: false, degraded: false,
+        storageBytes: 123, storageLimitBytes: 456, prunedDocs: 7, coverageSince: 1000,
+      });
+      expect(r).toMatchObject({ storageBytes: 123, storageLimitBytes: 456, prunedDocs: 7, coverageSince: 1000 });
     });
     it('ready=false 且非 degraded → indexing（“索引初始化中”）', () => {
       expect(normalizeStatus({ ready: false, building: false, degraded: false }).phase).toBe('indexing');

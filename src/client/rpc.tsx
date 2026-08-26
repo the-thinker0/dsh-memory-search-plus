@@ -32,6 +32,7 @@ export interface SearchHit {
    * already merged; matchCount equals this array's length. */
   readonly spans: readonly (readonly [number, number])[]
   readonly matchCount: number
+  readonly textTruncated: boolean
 }
 
 export interface SearchResult {
@@ -52,6 +53,10 @@ export interface IndexStatus {
   readonly rebuildCurrent: number | null
   /** Sessions queued for the current full rebuild; null when idle. */
   readonly rebuildTotal: number | null
+  readonly storageBytes: number | null
+  readonly storageLimitBytes: number | null
+  readonly prunedDocs: number
+  readonly coverageSince: number | null
 }
 
 /**
@@ -158,7 +163,7 @@ export function normalizeSearch(payload: unknown): SearchResult {
     // never jumpable), normalized to ''.
     const anchorKey = asString(h.anchorKey, '')
     if (sessionId === '') continue
-    const text = asString(h.text, '').slice(0, 4000)
+    const text = asString(h.text, '').slice(0, 8192)
     const spans = toSpans(h.spans, text.length)
     const rawMatchCount = h.matchCount
     hits.push({
@@ -175,6 +180,7 @@ export function normalizeSearch(payload: unknown): SearchResult {
       matchCount: typeof rawMatchCount === 'number' && Number.isFinite(rawMatchCount) && rawMatchCount >= 0
         ? Math.floor(rawMatchCount)
         : spans.length,
+      textTruncated: h.textTruncated === true,
     })
   }
   return { hits, error: null, errorCode: null, truncated: record.truncated === true }
@@ -196,7 +202,11 @@ export function normalizeSearch(payload: unknown): SearchResult {
  */
 export function normalizeStatus(payload: unknown): IndexStatus {
   if (payload === null || typeof payload !== 'object') {
-    return { phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null, rebuildCurrent: null, rebuildTotal: null }
+    return {
+      phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
+      rebuildCurrent: null, rebuildTotal: null, storageBytes: null,
+      storageLimitBytes: null, prunedDocs: 0, coverageSince: null,
+    }
   }
   const record = payload as {
     ok?: unknown; phase?: unknown; status?: unknown; message?: unknown; error?: unknown;
@@ -204,6 +214,7 @@ export function normalizeStatus(payload: unknown): IndexStatus {
     sessions?: unknown; messages?: unknown;
     indexedSessions?: unknown; indexedMessages?: unknown; indexedDocs?: unknown;
     rebuildCurrent?: unknown; rebuildTotal?: unknown;
+    storageBytes?: unknown; storageLimitBytes?: unknown; prunedDocs?: unknown; coverageSince?: unknown;
   }
   if (record.ok === false) {
     const failure = errorOf(record)
@@ -214,6 +225,10 @@ export function normalizeStatus(payload: unknown): IndexStatus {
       indexedMessages: null,
       rebuildCurrent: null,
       rebuildTotal: null,
+      storageBytes: null,
+      storageLimitBytes: null,
+      prunedDocs: 0,
+      coverageSince: null,
     }
   }
   // Contract-first boolean mapping; alternate shape only when the contract
@@ -253,5 +268,9 @@ export function normalizeStatus(payload: unknown): IndexStatus {
     indexedMessages: messages,
     rebuildCurrent: typeof record.rebuildCurrent === 'number' ? record.rebuildCurrent : null,
     rebuildTotal: typeof record.rebuildTotal === 'number' ? record.rebuildTotal : null,
+    storageBytes: typeof record.storageBytes === 'number' ? record.storageBytes : null,
+    storageLimitBytes: typeof record.storageLimitBytes === 'number' ? record.storageLimitBytes : null,
+    prunedDocs: typeof record.prunedDocs === 'number' ? Math.max(0, Math.floor(record.prunedDocs)) : 0,
+    coverageSince: typeof record.coverageSince === 'number' ? record.coverageSince : null,
   }
 }

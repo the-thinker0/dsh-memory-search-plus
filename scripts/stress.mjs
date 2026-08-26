@@ -187,7 +187,7 @@ async function loadImpl(path) {
   const m = await import(href)
   const fn = m.createSearchIndex ?? m.default?.createSearchIndex
   if (!fn) throw new Error(`--impl ${path} 未导出 createSearchIndex`)
-  return fn
+  return { createSearchIndex: fn, upsertRecordsCooperatively: m.upsertRecordsCooperatively }
 }
 
 function openRef(path) {
@@ -227,12 +227,16 @@ function tokenize(input) {
 
 async function makeBackend() {
   if (IMPL) {
-    const createSearchIndex = await loadImpl(IMPL)
+    const { createSearchIndex, upsertRecordsCooperatively } = await loadImpl(IMPL)
     const idx = createSearchIndex({ dbPath })
     return {
       kind: `impl ${IMPL}`,
       async writeBatch(records, rebuildIds) {
-        await idx.upsertRecords(records, rebuildIds)
+        if (typeof upsertRecordsCooperatively === 'function') {
+          await upsertRecordsCooperatively(idx, records, rebuildIds)
+        } else {
+          await idx.upsertRecords(records, rebuildIds)
+        }
       },
       async search(q) {
         return (await idx.search(q, { limit: 60 })).hits.length
@@ -267,7 +271,7 @@ async function makeBackend() {
         .join(' ')
       if (fts === '') return 0
       const rows = db.prepare('SELECT text FROM ftsevents WHERE ftsevents MATCH ? LIMIT 300').all(fts)
-      const terms = q.toLowerCase().split(/\s+/).filter(Boolean)
+      const terms = [...q.toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)].map((match) => match[0])
       return rows.filter((row) => terms.every((t) => String(row.text).toLowerCase().includes(t))).length
     },
     close() {
@@ -340,7 +344,7 @@ async function scenarioWrite(backend) {
 }
 
 async function scenarioQuery(backend) {
-  console.log(`\n[query] 窄词 / 宽词 / 多关键词 AND（各 ${QUERIES} 次）`)
+  console.log(`\n[query] 窄词 / 宽词 / 多关键词 AND（各 ${QUERIES} 次冷查询；标点变体绕过 LRU）`)
   const groups = [
     { name: '窄短语', queries: ['查找聊天记录', '增量索引', 'query latency'] },
     { name: '宽单字/词', queries: ['索引', '聊天', '搜索'] },
@@ -351,7 +355,7 @@ async function scenarioQuery(backend) {
     const lat = []
     let hits = 0
     for (let i = 0; i < QUERIES; i++) {
-      const q = g.queries[i % g.queries.length]
+      const q = `${'!'.repeat(i + 1)}${g.queries[i % g.queries.length]}`
       const t0 = performance.now()
       hits += await backend.search(q)
       lat.push(performance.now() - t0)

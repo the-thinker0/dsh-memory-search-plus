@@ -84,15 +84,17 @@ export interface SearchHit {
   sessionId: string; sessionTitle: string; seq: number; type: string;
   role: 'user' | 'assistant' | 'tool' | string | null; time: number;
   anchorKey: string | null; text: string; snippet: string;
-  spans: Array<[number, number]>; matchCount: number;
+  spans: Array<[number, number]>; matchCount: number; textTruncated: boolean;
 }
 export function createSearchIndex(options?: {
   dbPath?: string;              // 默认 ${DSH_HOME||~/.dsh}/storages/memory-search/index.db；支持 ':memory:'
   sqliteModule?: unknown;       // 测试注入；缺省时内部动态导入 node:sqlite（try 包裹）
+  maxIndexBytes?: number|null;  // 逻辑容量预算；0/null=不限量
 }): SearchIndex
 export interface SearchIndex {
   ready: boolean; degraded: boolean;
-  status(): { ready: boolean; indexedSessions: number; indexedDocs: number; building: boolean; degraded: boolean };
+  status(): { ready: boolean; indexedSessions: number; indexedDocs: number; building: boolean; degraded: boolean;
+    storageBytes?: number; storageLimitBytes?: number|null; prunedDocs?: number; coverageSince?: number|null };
   upsertRecords(records: IndexRecord[], rebuildSessionIds?: string[]): void | Promise<void>;
   removeSession(sessionId: string): void | Promise<void>;
   search(query: string, options?: { limit?: number; surface?: 'current' | 'shadowed' | 'log-only' | 'all' }):
@@ -103,7 +105,10 @@ export interface SearchIndex {
   clearSessionDirty(sessionId: string): void;
   advanceSessionWatermark(sessionId: string, maxSeq: number): void;
   listSessionIds(): string[];
+  beginBatch(): void;
+  endBatch(): void;
 }
+export function upsertRecordsCooperatively(index, records, rebuildSessionIds?, batchSize?): Promise<void>
 ```
 
 关键语义（测试即验收）：
@@ -113,6 +118,9 @@ export interface SearchIndex {
 - `rebuildSessionIds` 指定整会话重建：**丢弃该会话 surface==='shadowed' 的记录**（压缩替换），保留 current/log-only。**首次全量建库（filterEvents 全量记录）同样应以 rebuildSessionIds 传入**（与增量压缩路径一致）。
 - `:memory:` 与文件路径都支持；close 后重开同一路径数据仍在（WAL 持久化）。
 - role 映射（B6 定案）：user/message→user、assistant/message→assistant、tool/call|tool/result→tool，**其余 → 'other'**（client-eng t7 §6 复核确认；客户端 roleOf 亦重推导为 'other'）。
+- schema v3：`ftsevents` 必须为 `contentless_delete=1, detail=none`，正文与元数据只在 `docs` 表保存；v1/v2 迁移保留可搜索数据并删除 `event_keys`。
+- 默认逻辑容量预算 1 GiB；超限按时间淘汰最旧派生行，但保留 `session_state.max_seq`，不得删除原始会话。
+- 长用户/Agent 文本最多 8,192 字符，工具/错误文本最多 4,096 字符；截断时保留头尾并设置 `textTruncated=true`。
 
 语义细化（与 architect ADR-6/§5.2-6 对齐，已由测试锁定）：
 - **两层 spans 语义**：`SearchHit.spans` = 相对 **text** 的字符偏移（测试以 `h.text.slice(s, e)` 断言）；`buildSnippet` 返回值的 `spans` = 相对 **snippet**（测试以 `r.snippet.slice(s, e)` 断言）。命中层保留原偏移供高亮，纯函数层归一化到摘要。
@@ -128,7 +136,7 @@ export function buildSnippet(text: string, spans: Array<[number, number]>, radiu
   { snippet: string; spans: Array<[number, number]>; start: number }   // spans 相对 snippet
 ```
 
-二段式搜索入口为 `SearchIndex.search`：阶段 1 FTS 召回（token AND，surface='current' 优先，LIMIT 300）→ 阶段 2 `text.toLowerCase()` 逐词 `indexOf` 精确校验（**多关键词按词分别校验，不能整串 indexOf**，否则"多关键词 AND"验收失败）→ 计算 spans（原始 text 字符偏移）与 snippet（首个匹配 ±120 字符）→ 按 time DESC、同 time 按 seq DESC 排序 → `truncated`。
+二段式搜索入口为 `SearchIndex.search`：阶段 1 FTS token AND 召回，按时间桶 rowid 倒序从 128 候选开始自适应扩张，最多 2,048 候选并受 100 ms 阶段预算约束 → 阶段 2 `text.toLowerCase()` 按查询字面片段做 AND 校验（中文连续串不能被重排 token 冒充）→ 计算 spans/snippet → 精确按 `time DESC, seq DESC` 排序，默认返回 100、最多 200 条。未穷尽候选或命中超过 limit 时 `truncated=true`。
 
 ### 降级
 

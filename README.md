@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh.md)
 
-Memory Search Plus is an independent [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web plugin that adds **local, cross-session, full-text search over all of your conversations**. It builds a SQLite FTS5 index (with Chinese word segmentation) in the background, then lets you search everything you have ever discussed — with a ChatGPT/VSCode-style results panel and precise jump-to-message targeting with highlight.
+Memory Search Plus is an independent [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web plugin for local, cross-session full-text search. It maintains a rebuildable, storage-bounded SQLite FTS5 derivative; source conversations remain authoritative.
 
 This repository is tagged with the [`dsh-plugin`](https://github.com/topics/dsh-plugin) topic for discoverability.
 
@@ -10,11 +10,12 @@ This repository is tagged with the [`dsh-plugin`](https://github.com/topics/dsh-
 
 - **Search across all sessions, not just the open one.** Every indexed user message, assistant answer and tool call becomes searchable from one place.
 - **Full-text index, not a filter.** Built on SQLite FTS5 with a custom tokenizer pipeline (Intl.Segmenter for Chinese/English words, CJK bigrams and single characters, English case normalization), so Chinese substrings, English phrases, mixed-language queries and multi-keyword AND queries all work.
-- **Two-stage search for exact highlighting.** Stage 1 reads a bounded FTS candidate window; stage 2 verifies candidates with literal matching, sorts the recalled hits by time, and computes exact `spans` for snippet highlighting. `SearchHit.spans` are `[start, end)` character offsets **into the full message text** (the snippet is only a windowed excerpt), so the client can render precise highlights at any width. False positives from the FTS tokenizer never reach the UI.
+- **Adaptive two-stage search.** Recall starts at 128 candidates, expands only as needed, stops at 2,048 candidates or its time budget, then performs literal verification and highlighting. Responses default to 100 and cap at 200 hits instead of sending thousands of rows to the UI.
 - **Precise message targeting.** Results are grouped by session and time-descending; clicking a hit loads older history as needed, scrolls to the exact message and highlights it.
 - **ChatGPT/VSCode-style UI.** A "find in conversations" pill in the wide sidebar opens a floating results panel with role filters (All / User / Agent / Tool). Open it with the pill or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>.
 - **Incremental indexing.** New events are appended to the index as they arrive; compaction checkpoints rebuild only their session; removed sessions are deleted. Settings shows rebuild progress. A startup and every-5-minute background reconcile keeps the index consistent. Branch/fork conversations are indexed; true subagent sessions (`origin=subagent`) are not.
-- **Runs fully locally.** The index lives in `${DSH_HOME}/storages/memory-search/index.db` (WAL). The plugin performs no network requests and collects no telemetry.
+- **Compact and bounded.** Schema v3 uses contentless FTS (no duplicated document copy inside FTS), `detail=none`, and a separate document table. User/Agent messages index up to 8 Ki characters; tool output indexes a balanced 4 Ki head/tail preview and is labelled as such in results.
+- **Runs fully locally.** The WAL database lives at `${DSH_HOME}/storages/memory-search/index.db` with a default 1 GiB logical budget. At the budget only the oldest derived rows are evicted—never source conversations. Settings reports disk use, coverage start, and eviction count. No network calls or telemetry are used.
 
 ## Performance targets
 
@@ -25,6 +26,14 @@ This repository is tagged with the [`dsh-plugin`](https://github.com/topics/dsh-
 | Incremental update | only changed events are touched |
 
 Measured numbers from the bundled benchmark (`scripts/bench.mjs`) are recorded in the QA output.
+
+### Capacity policy
+
+- Default: 1 GiB.
+- `DSH_MEMORY_SEARCH_MAX_INDEX_MB=<MiB>` changes the limit (64–16384 MiB).
+- `DSH_MEMORY_SEARCH_MAX_INDEX_MB=0` explicitly selects an unlimited index.
+
+The index is a derivative cache. Eviction never modifies DSH session files; a manual rebuild rereads the source and converges to the configured budget again.
 
 ## Install
 
@@ -74,7 +83,7 @@ The **host API contract** — module interfaces (`tokenize`, `extractSessionEven
 
 ## Privacy
 
-Everything is local: session events are read from your local DSH storage, indexed into a local SQLite database, and the plugin registers no network calls, no analytics, no telemetry and no external CDN assets. The only persistence is the local `memory-search/index.db`.
+Everything is local: session events are read from local DSH storage into a bounded SQLite derivative. The plugin registers no network calls, analytics, telemetry, or external CDN assets. SQLite/FTS secure deletion is enabled, and only the newest corrupt-index backup generation is retained.
 
 ## Status
 

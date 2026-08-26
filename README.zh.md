@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的独立 Web 插件，为你的**全部会话**提供**本地跨会话全文搜索**：它在后台构建 SQLite FTS5 索引（含中文分词），让你可以一次搜索所有聊过的内容——ChatGPT/VSCode 风格的结果面板，点击即可精确定位到目标消息并高亮。
+Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的独立 Web 插件，为本机会话提供**跨会话全文搜索**。它在后台维护一个可重建、有容量上限的 SQLite FTS5 派生索引；原始会话始终是事实源。
 
 本仓库带有 [`dsh-plugin`](https://github.com/topics/dsh-plugin) GitHub topic，便于在生态里被发现。
 
@@ -10,11 +10,12 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 
 - **跨会话搜索，而非仅当前会话。** 所有已索引的用户消息、助手回复与工具调用，都从一个入口检索。
 - **全文索引，不是侧边栏过滤。** 基于 SQLite FTS5，自定义分词管线（Intl.Segmenter 中英分词 + CJK 二元组 + CJK 单字 + 英文大小写归一），中文子串、英文短语、中英混合、多关键词 AND 均可命中。
-- **二段式搜索保证精准高亮。** 阶段 1 从 FTS 读取有界候选窗；阶段 2 对候选做字面匹配校验、按时间排序并计算精确 `spans` 用于高亮。`SearchHit.spans` 是**相对完整消息文本**的 `[start, end)` 字符偏移（snippet 只是窗口化摘录），客户端可据此在任意宽度下渲染精确高亮。分词器带来的假阳性不会进入 UI。
+- **自适应二段式搜索。** 阶段 1 从 128 条候选起步，按需要扩张、最多扫描 2,048 条并受时间预算约束；阶段 2 做字面校验和高亮。默认返回 100 条、最多 200 条，不会把上万行正文送进 UI。
 - **消息级精确定位。** 结果按会话分组、时间倒序；点击命中项会按需加载更早历史、滚动到目标消息并高亮。
 - **ChatGPT/VSCode 风格 UI。** 宽侧栏中的“查找聊天记录”按钮打开悬浮结果面板，可按角色筛选（全部 / 用户 / Agent / 工具）。可用按钮或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 快捷键打开。
 - **增量索引。** 新事件实时追加；压缩检查点只重建对应会话；会话删除同步移除；设置页显示重建进度。启动与每 5 分钟后台对账保证一致性。分支/fork 会话会索引；真正的子代理会话（`origin=subagent`）不索引。
-- **完全本地运行。** 索引位于 `${DSH_HOME}/storages/memory-search/index.db`（WAL 模式）。插件不做任何网络请求，不采集遥测数据。
+- **紧凑且有界。** schema v3 使用 contentless FTS（不在 FTS 内重复保存正文）、`detail=none` 和独立文档表。用户/Agent 消息最多索引 8 Ki 字符，工具输出最多 4 Ki 字符并保留头尾；结果会标记“索引预览”。
+- **完全本地运行。** 索引位于 `${DSH_HOME}/storages/memory-search/index.db`（WAL 模式），默认逻辑预算 1 GiB。超过预算只淘汰最旧索引条目，不删除会话；设置页显示磁盘占用、覆盖起点和淘汰数量。插件不做网络请求或遥测。
 
 ## 性能指标（目标）
 
@@ -25,6 +26,14 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 | 增量更新 | 仅触碰变化事件 |
 
 实测数据见基准脚本 `scripts/bench.mjs` 的 QA 输出记录。
+
+### 容量策略
+
+- 默认上限：1 GiB。
+- `DSH_MEMORY_SEARCH_MAX_INDEX_MB=<MiB>`：调整上限（64–16384 MiB）。
+- `DSH_MEMORY_SEARCH_MAX_INDEX_MB=0`：显式选择无限索引。
+
+索引是派生缓存；容量淘汰不会修改 DSH 会话文件。手动重建会重新读取事实源，并再次按照当前容量预算收敛。
 
 ## 安装
 
@@ -74,7 +83,7 @@ pnpm run check   # typecheck + build（tsdown）+ pack 预检
 
 ## 隐私
 
-一切都在本地：会话事件从你的本地 DSH 存储读取、写入本地 SQLite 索引；插件不发起网络调用、无分析、无遥测、不使用外部 CDN 资源。唯一持久化的是本地 `memory-search/index.db`。
+一切都在本地：会话事件从本地 DSH 存储读取、写入有界 SQLite 派生索引；插件不发起网络调用、无分析、无遥测、不使用外部 CDN 资源。SQLite 与 FTS 删除采用安全清理模式，损坏索引备份最多保留最近一代。
 
 ## 状态
 

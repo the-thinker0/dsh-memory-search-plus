@@ -1,10 +1,10 @@
 /**
  * extract — 事件文本抽取与锚点键。
  *
- * v1 索引范围（ADR-12，用户验收裁定）：只索引会话可见正文——
+ * 索引范围（ADR-12，用户验收裁定）：索引会话可见正文与工具文字——
  *  - user/message → contentText(data.content)
  *  - assistant/message → contentText(data.message.content)
- *  - 其余类型（tool 调用/输出、todo、turn 统计等运行痕迹）→ ""（跳过索引）。
+ *  - tool/call、tool/result → 有界工具预览；todo、turn 统计等跳过。
  * 锚点键公式（消息级定位，与 dsh-client-ui-conversation chat projection 的
  * conversationContextKey(kind,id)=`${kind.length}:${kind}${id}` 一致）：
  *  - user/message → "13:input-message"+id
@@ -13,7 +13,8 @@
  * joinText = trim → filter(Boolean) → join("\n")。
  */
 
-import { MAX_INDEX_TEXT_CHARS, type IndexRecord, type SessionEvent, type Surface } from './types.ts'
+import { boundIndexText } from './index-text.ts'
+import { type IndexRecord, type SessionEvent, type Surface } from './types.ts'
 
 /** trim → filter 空 → join("\n")。 */
 export function joinText(parts: readonly string[]): string {
@@ -221,14 +222,15 @@ export function buildIndexRecordsFromEvents(
     if (eventSurface === 'shadowed') continue
     const text = extractSessionEventText(event)
     if (text.length === 0) continue
-    const bounded = text.length > MAX_INDEX_TEXT_CHARS ? text.slice(0, MAX_INDEX_TEXT_CHARS) : text
+    const bounded = boundIndexText(text, event.type)
     records.push({
       sessionId,
       seq: event.seq!,
       type: event.type,
       time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now(),
       surface: eventSurface,
-      text: bounded,
+      text: bounded.text,
+      textTruncated: bounded.truncated,
       anchorKey: anchorKeyFor(event),
     })
   }
