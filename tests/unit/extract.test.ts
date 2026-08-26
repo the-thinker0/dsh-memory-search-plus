@@ -154,4 +154,42 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ seq: 6, text: '查找聊天记录' });
   });
+
+  it('压缩会话本地 fold surface，不把检查点注入上下文写入索引', () => {
+    const fold = loaded.mod!.foldRawEventSurfaces as (events: any[]) => Map<number, string>;
+    const build = loaded.mod!.buildIndexRecordsFromEvents as (id: string, events: any[]) => any[];
+    const fx = JSON.parse(readFileSync(join(here, '..', 'fixtures', 'session-compaction.json'), 'utf8'));
+    const surfaces = fold(fx.events);
+    expect(surfaces.get(2)).toBe('shadowed');
+    expect(surfaces.get(4)).toBe('log-only');
+    expect(surfaces.get(9)).toBe('shadowed');
+    expect(surfaces.get(12)).toBe('current');
+    expect(surfaces.get(13)).toBe('current');
+    const records = build(fx.sessionId, fx.events);
+    const bySeq = new Map(records.map((r: any) => [r.seq, r]));
+    expect(bySeq.has(2)).toBe(false);
+    expect(bySeq.get(4)?.surface).toBe('log-only');
+    expect(bySeq.has(12)).toBe(false);
+    expect(bySeq.get(13)).toMatchObject({ surface: 'current', type: 'assistant/message' });
+  });
+
+  it('fold replace 按区间判断，超大 start/end 不会卡死', () => {
+    const fold = loaded.mod!.foldRawEventSurfaces as (events: any[]) => Map<number, string>;
+    const started = performance.now();
+    const surfaces = fold([
+      {
+        type: 'user/message', seq: 0, time: 1, surfaceOp: 'append',
+        data: { id: 'a', source: { kind: 'user' }, content: [{ type: 'text', text: '旧' }] },
+      },
+      {
+        type: 'user/message', seq: 1, time: 2,
+        surfaceOp: { op: 'replace', start: 0, end: Number.MAX_SAFE_INTEGER },
+        sourceEventSeqs: [0],
+        data: { id: 'b', source: { kind: 'user' }, content: [{ type: 'text', text: '新' }] },
+      },
+    ]);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(surfaces.get(0)).toBe('shadowed');
+    expect(surfaces.get(1)).toBe('current');
+  });
 });

@@ -324,8 +324,10 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
       })
       if (outcome.ok) {
         closeOverlay()
-      } else if (outcome.reason === 'compacted' || outcome.reason === 'not-rendered') {
+      } else if (outcome.reason === 'compacted') {
         setToast(t('toast.anchorMissing'))
+      } else if (outcome.reason === 'not-rendered') {
+        setToast(t('toast.anchorPending'))
       } else {
         setToast(t('toast.sessionUnavailable'))
       }

@@ -16,9 +16,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const mod = await loadModule(join(here, '..', '..', 'src', 'index.ts'));
 
 describe.skipIf(notLoaded(mod))('RPC 层标题升级 (src/index.ts)', () => {
-  it('导出 applyTitleObservations / upgradeTitlesWith', () => {
+  it('导出 applyTitleObservations / upgradeTitlesWith / applyParentTitles', () => {
     expect(hasExport(mod, 'applyTitleObservations')).toBe(true);
     expect(hasExport(mod, 'upgradeTitlesWith')).toBe(true);
+    expect(hasExport(mod, 'applyParentTitles')).toBe(true);
   });
 
   const makeHit = (sessionId: string, fallback: string) => ({
@@ -64,5 +65,21 @@ describe.skipIf(notLoaded(mod))('RPC 层标题升级 (src/index.ts)', () => {
       { sessionId: 'other', status: 'fulfilled', value: { title: { title: '别家' } } },
     ]);
     expect(hits[0].sessionTitle).toBe('ses-eeee');
+  });
+
+  it('applyParentTitles 用缓存父标题修饰子会话回退名，不需要 listSessions', () => {
+    const hits = [makeHit('ses-child000', 'ses-chil')];
+    const parentBySession = new Map([['ses-child000', 'ses-parent00']]);
+    const titleBySession = new Map([['ses-parent00', '主会话标题']]);
+    (mod.mod as any).applyParentTitles(hits, parentBySession, titleBySession);
+    expect(hits[0].sessionTitle).toBe('主会话标题 › ses-chil');
+  });
+
+  it('applyParentTitles 已有真实标题时不覆盖', () => {
+    const hits = [makeHit('ses-child000', '子代理自己的标题')];
+    const parentBySession = new Map([['ses-child000', 'ses-parent00']]);
+    const titleBySession = new Map([['ses-parent00', '主会话标题']]);
+    (mod.mod as any).applyParentTitles(hits, parentBySession, titleBySession);
+    expect(hits[0].sessionTitle).toBe('子代理自己的标题');
   });
 });

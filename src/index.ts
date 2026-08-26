@@ -13,7 +13,9 @@
  *  - session_state 持久水印：upsert/重建回写 max_seq/dirty/built_at；压缩检查点置
  *    dirty=1 持久化；启动 = 空库才 rebuildAll，非空库只 reconcile（断点续建语义）；
  *  - reconcile：① 新会话补索引 ② max_seq 缺口 readFrom(max_seq+1) 补齐 ③ 孤儿删除；
- *  - H3：全量重建 worker 池并发（env DSH_MEMORY_SEARCH_REINDEX_CONCURRENCY，默认 4，clamp 1..8）。
+ *  - H3：全量重建 worker 池并发（env DSH_MEMORY_SEARCH_REINDEX_CONCURRENCY，默认 8，clamp 1..16）。
+ *  - 重建热路径只 readFrom/readSession 一次，surface 由本地 foldRawEventSurfaces 折叠；
+ *    filterEvents 仅在原始日志读空时回退。
  *
  * - 可选服务：ctx.get('sessionQuery') / ctx.get('sessionPersistence')；缺失时插件可加载
  *   （ready=false，30s 探测重试），不硬 inject 避免进入 waiting。
@@ -61,8 +63,10 @@ const RECONCILE_BATCH = 20
 const MAX_PENDING_RECORDS_PER_SESSION = 5_000
 const MAX_PENDING_TEXT_CHARS_PER_SESSION = 8_000_000
 const TITLE_LOOKUP_TIMEOUT_MS = 1_500
+const SESSION_GRAPH_TTL_MS = 60_000
+const SESSION_GRAPH_TIMEOUT_MS = 2_000
 
-/** H3：重建并发度（env 可配；默认 4，clamp 1..8）。 */
+/** H3：重建并发度（env 可配；默认 8，clamp 1..16）。 */
 export function reindexConcurrency(): number {
   const raw = Number(process.env.DSH_MEMORY_SEARCH_REINDEX_CONCURRENCY)
   if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_REINDEX_CONCURRENCY
@@ -122,6 +126,56 @@ export function applyTitleObservations(hits: SearchHit[], observations: unknown[
 }
 
 /**
+ * 子代理会话通常无自身标题。命中仍是 id 前 8 位回退时，用已缓存的父标题修饰为
+ * 「父标题 › 子id前8位」。不查询 listSessions——那条路径在搜索热路径上可达十几秒。
+ */
+export function applyParentTitles(
+  hits: SearchHit[],
+  parentBySession: ReadonlyMap<string, string>,
+  titleBySession: ReadonlyMap<string, string>,
+): void {
+  for (const hit of hits) {
+    const fallback = hit.sessionId.slice(0, 8)
+    if (!hit.sessionTitle.startsWith(fallback)) continue
+    const parent = parentBySession.get(hit.sessionId)
+    if (parent === undefined) continue
+    const parentTitle = titleBySession.get(parent)
+    if (parentTitle !== undefined && parentTitle.length > 0) {
+      hit.sessionTitle = `${parentTitle} › ${hit.sessionTitle}`
+    }
+  }
+}
+
+function parentSessionOf(session: unknown): string | undefined {
+  if (session === null || typeof session !== 'object') return undefined
+  const rec = session as { parentSession?: unknown; header?: { parentSession?: unknown } }
+  if (typeof rec.parentSession === 'string' && rec.parentSession.length > 0) return rec.parentSession
+  const nested = rec.header?.parentSession
+  if (typeof nested === 'string' && nested.length > 0) return nested
+  return undefined
+}
+
+function titleProbeHits(ids: Iterable<string>): SearchHit[] {
+  const hits: SearchHit[] = []
+  for (const id of ids) {
+    hits.push({
+      sessionId: id,
+      sessionTitle: id.slice(0, 8),
+      seq: 0,
+      type: 'user/message',
+      role: 'user',
+      time: 0,
+      anchorKey: null,
+      text: '',
+      snippet: '',
+      spans: [],
+      matchCount: 0,
+    })
+  }
+  return hits
+}
+
+/**
  * RPC 层标题升级入口：readTitleSnapshots 拒绝/异常时保留回退（id 前 8 位）。
  */
 export async function upgradeTitlesWith(
@@ -172,6 +226,11 @@ class MemorySearchRemoteService extends TypertRemoteService {
   private readonly pendingEvents = new Map<string, PendingBatch>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
+  /** 搜索热路径标题/父会话图缓存。listSessions 很贵，绝不能跟在每次 search 后面。 */
+  private readonly titleBySession = new Map<string, string>()
+  private readonly parentBySession = new Map<string, string>()
+  private sessionGraphAt = 0
+  private sessionGraphInflight: Promise<void> | null = null
 
   constructor(ctx: Context) {
     super(ctx, 'memorySearch')
@@ -219,7 +278,11 @@ class MemorySearchRemoteService extends TypertRemoteService {
           subscribe('session/created', (session: unknown) => {
             const sessionId =
               session !== null && typeof session === 'object' ? (session as { id?: string }).id : undefined
-            if (typeof sessionId === 'string') this.disposedSessions.delete(sessionId)
+            if (typeof sessionId !== 'string') return
+            this.disposedSessions.delete(sessionId)
+            const parent = parentSessionOf(session)
+            if (parent !== undefined) this.parentBySession.set(sessionId, parent)
+            else this.parentBySession.delete(sessionId)
           }),
         )
       } catch {
@@ -380,10 +443,10 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   /**
-   * Fast rebuild: one persistence read (readFrom / readSession).
-   * filterEvents is a second load of the same session and queues on the same
-   * per-id chain, so it is used only when the raw log contains a compaction
-   * rewrite (we need its surface fold to drop shadowed rows).
+   * Fast rebuild: one persistence read (readFrom / readSession). Surface is
+   * folded locally from surfaceOp/sourceEventSeqs so compacted sessions do
+   * not pay a second filterEvents load on the same per-id queue.
+   * filterEvents is only the fallback when the raw log is empty.
    */
   private async collectRebuildRecords(sessionId: string): Promise<{ records: IndexRecord[]; maxSeq: number } | null> {
     const rawEvents = await this.loadRawEvents(sessionId)
@@ -394,8 +457,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
     for (const event of rawEvents) {
       if (Number.isSafeInteger(event.seq)) maxSeq = Math.max(maxSeq, event.seq!)
     }
-    const compacted = rawEvents.some((event) => requiresSurfaceRebuild(event))
-    if (rawEvents.length > 0 && !compacted) {
+    if (rawEvents.length > 0) {
       const records = buildIndexRecordsFromEvents(sessionId, rawEvents)
       for (const record of records) maxSeq = Math.max(maxSeq, record.seq)
       return { records, maxSeq }
@@ -428,6 +490,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
     const records: IndexRecord[] = []
     for (const doc of docs) {
       if (skipUserInjection.has(doc.seq)) continue
+      if (doc.surface === 'shadowed') continue
       records.push({
         sessionId,
         seq: doc.seq,
@@ -495,11 +558,11 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   // -------------------------------------------------------------------------
-  // H3：并发构建池（默认 8，范围 1..16）。filterEvents 会对同一 session id
-  // 再走一遍 persistence 队列，所以热路径只 readFrom/readSession 一次。
+  // H3：并发构建池（默认 8，范围 1..16）。热路径只 readFrom/readSession 一次。
+  // 并发不宜再加：readFrom 会把整份解压日志留在内存，16 路会把磁盘和 GC 打满。
   // -------------------------------------------------------------------------
   /**
-   * 并发构建会话列表（每会话 filterEvents + 锚点读取 + 同事务 upsert）。
+   * 并发构建会话列表（每会话一次 raw log + 同事务 upsert）。
    * 期间 this.building=true：search 可查已索引部分并返回 partial:true，
    * 已建会话不重复读（断点续建依赖 session_state 行）。
    * 单会话失败记录 warn 并保留 dirty（下次 probe/reconcile 续建）。
@@ -551,16 +614,23 @@ class MemorySearchRemoteService extends TypertRemoteService {
     try {
       const sessionQuery = this.queryService()
       if (sessionQuery === undefined) return false
-      let sessions: Array<{ id?: string; header?: { id?: string } }> = []
+      let sessions: Array<{ id?: string; header?: { id?: string; parentSession?: string } }> = []
       try {
         const result = await sessionQuery.listSessions()
         if (!Array.isArray(result)) throw new TypeError('listSessions returned a non-array payload')
         sessions = result
+        this.ingestSessionGraph(sessions)
       } catch (error) {
         console.warn(`[memory-search] listSessions 失败: ${error instanceof Error ? error.message : String(error)}`)
         return false
       }
+      // 用户验收裁定：子代理会话（parentSession 非空）是 Agent 内部过程，
+      // 默认不索引——避免任务注入与团队消息污染「用户」搜索结果。
       const ids = [...new Set(sessions
+        .filter((record) => {
+          const parent = record.header?.parentSession
+          return !(typeof parent === 'string' && parent.length > 0)
+        })
         .map((record) => record.header?.id)
         .filter((id): id is string => typeof id === 'string' && id.length > 0))]
       const sourceIds = new Set(ids)
@@ -600,6 +670,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // 增量：session/event → debounce 批量 upsert；压缩/裁剪替换 → dirty=1 + 重建
   // -------------------------------------------------------------------------
   private onSessionEvent(sessionId: string, event: SessionEvent): void {
+    // 子代理会话排除（用户验收裁定）：Agent 内部过程不入索引。
+    if (this.parentBySession.has(sessionId)) return
     // 表面替换事件：① 压缩检查点（user/message+source.plugin='compact'）；
     // ② tool-result 裁剪（compaction/prune + 随后的替换 tool/result）。
     // 两者都会把旧节点置为 shadowed，必须整会话重建刷新 surface 分类。
@@ -679,6 +751,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
     this.disposedSessions.add(sessionId)
     this.dirtySessions.delete(sessionId)
     this.pendingEvents.delete(sessionId)
+    this.titleBySession.delete(sessionId)
+    this.parentBySession.delete(sessionId)
     try {
       this.index.removeSession(sessionId)
     } catch {
@@ -690,58 +764,88 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // 标题升级：upgradeTitlesWith（H1 修复；失败回退 id 前 8 位）。
   // 用户验收反馈：子代理会话（AgentTeams 成员等）通常无自身标题 → 显示 "session-xxxx"
   // 无意义。改为：子代理标题 = 「父会话标题 › 子标题/子 id 前 8 位」。
+  // 搜索热路径禁止 listSessions：114 个会话全量列举可达十几秒，比 FTS 本身贵两个数量级。
   // -------------------------------------------------------------------------
+  private ingestSessionGraph(sessions: Array<{ header?: { id?: string; parentSession?: string } }>): void {
+    for (const rec of sessions) {
+      const id = rec?.header?.id
+      if (typeof id !== 'string' || id.length === 0) continue
+      const parent = rec?.header?.parentSession
+      if (typeof parent === 'string' && parent.length > 0) this.parentBySession.set(id, parent)
+      else this.parentBySession.delete(id)
+    }
+    this.sessionGraphAt = Date.now()
+  }
+
+  private refreshSessionGraph(): void {
+    if (this.sessionGraphInflight !== null) return
+    if (Date.now() - this.sessionGraphAt < SESSION_GRAPH_TTL_MS) return
+    const sessionQuery = this.queryService()
+    if (sessionQuery === undefined) return
+    this.sessionGraphInflight = this.loadSessionGraph(sessionQuery).finally(() => {
+      this.sessionGraphInflight = null
+    })
+    this.runBackground('session graph', () => this.sessionGraphInflight ?? Promise.resolve())
+  }
+
+  private async loadSessionGraph(sessionQuery: SessionQueryLike): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const sessions = await Promise.race([
+        sessionQuery.listSessions(),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), SESSION_GRAPH_TIMEOUT_MS)
+        }),
+      ])
+      if (Array.isArray(sessions)) {
+        this.ingestSessionGraph(sessions as Array<{ header?: { id?: string; parentSession?: string } }>)
+      }
+    } catch {
+      /* 父图失败不致命 */
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  private rememberTitles(hits: SearchHit[]): void {
+    for (const hit of hits) {
+      const fallback = hit.sessionId.slice(0, 8)
+      if (hit.sessionTitle.length > 0 && hit.sessionTitle !== fallback) {
+        this.titleBySession.set(hit.sessionId, hit.sessionTitle)
+      }
+    }
+  }
+
+  private applyCachedSessionTitles(hits: SearchHit[]): void {
+    for (const hit of hits) {
+      const cached = this.titleBySession.get(hit.sessionId)
+      if (cached !== undefined) hit.sessionTitle = cached
+    }
+  }
+
   private async upgradeTitles(hits: SearchHit[]): Promise<void> {
     const sessionQuery = this.queryService()
     if (sessionQuery === undefined || typeof sessionQuery.readTitleSnapshots !== 'function') return
-    const read = async (ids: string[]): Promise<unknown[]> =>
-      (await sessionQuery.readTitleSnapshots(ids)) as unknown[]
-    await upgradeTitlesWith(hits, read)
-    // 二次增强：仍是无意义回退标题（= 原始 id 前 8 位）的命中，用父会话标题修饰为
-    // 「父标题 › 子id前8位」（子代理会话通常无自身标题）。
-    try {
-      const sessions = (await sessionQuery.listSessions()) as Array<{ header?: { id?: string; parentSession?: string } }>
-      const parentOf = new Map<string, string>()
-      for (const rec of sessions) {
-        const id = rec?.header?.id
-        const parent = rec?.header?.parentSession
-        if (typeof id === 'string' && typeof parent === 'string' && parent.length > 0) {
-          parentOf.set(id, parent)
-        }
-      }
-      const fallbackPrefix = (id: string): string => id.slice(0, 8)
-      const needParent = new Set<string>()
-      for (const hit of hits) {
-        const parent = parentOf.get(hit.sessionId)
-        if (parent === undefined) continue
-        if (!hit.sessionTitle.startsWith(fallbackPrefix(hit.sessionId))) continue
-        needParent.add(parent)
-      }
-      if (needParent.size > 0) {
-        const parentTitles = new Map<string, string>()
-        const observations = (await sessionQuery.readTitleSnapshots([...needParent])) as Array<{
-          sessionId?: string
-          value?: { title?: { title?: string } }
-        }>
-        for (const observation of observations) {
-          const title = observation?.value?.title?.title
-          if (observation?.sessionId !== undefined && typeof title === 'string' && title.length > 0) {
-            parentTitles.set(observation.sessionId, title)
-          }
-        }
-        for (const hit of hits) {
-          const parent = parentOf.get(hit.sessionId)
-          if (parent === undefined) continue
-          if (!hit.sessionTitle.startsWith(fallbackPrefix(hit.sessionId))) continue
-          const parentTitle = parentTitles.get(parent)
-          if (parentTitle !== undefined && parentTitle.length > 0) {
-            hit.sessionTitle = `${parentTitle} › ${hit.sessionTitle}`
-          }
-        }
-      }
-    } catch {
-      /* 父标题修饰失败不致命 */
+    this.applyCachedSessionTitles(hits)
+    applyParentTitles(hits, this.parentBySession, this.titleBySession)
+
+    const missing = new Set<string>()
+    for (const hit of hits) {
+      if (!this.titleBySession.has(hit.sessionId)) missing.add(hit.sessionId)
+      const parent = this.parentBySession.get(hit.sessionId)
+      if (parent !== undefined && !this.titleBySession.has(parent)) missing.add(parent)
     }
+    if (missing.size > 0) {
+      const read = async (ids: string[]): Promise<unknown[]> =>
+        (await sessionQuery.readTitleSnapshots(ids)) as unknown[]
+      const probes = titleProbeHits(missing)
+      await upgradeTitlesWith(probes, read)
+      this.rememberTitles(probes)
+      this.applyCachedSessionTitles(hits)
+      applyParentTitles(hits, this.parentBySession, this.titleBySession)
+      this.rememberTitles(hits)
+    }
+    this.refreshSessionGraph()
   }
 
   // -------------------------------------------------------------------------
@@ -754,24 +858,43 @@ class MemorySearchRemoteService extends TypertRemoteService {
       const sessionQuery = this.queryService()
       const persistence = this.persistenceService()
       if (sessionQuery === undefined || persistence === undefined || this.closed) return false
-      let source: Array<{ id?: string; header?: { id?: string } }> = []
+      let source: Array<{ id?: string; header?: { id?: string; parentSession?: string } }> = []
       try {
         const result = await sessionQuery.listSessions()
         if (!Array.isArray(result)) return false
         source = result
+        this.ingestSessionGraph(source)
       } catch {
         return false
       }
-      const sourceIds = new Set(
+      // 子代理会话排除（用户验收裁定）：parentSession 非空 = Agent 内部过程，不索引。
+      const subagentIds = new Set(
         source
+          .filter((record) => {
+            const parent = record.header?.parentSession
+            return typeof parent === 'string' && parent.length > 0
+          })
           .map((record) => record.header?.id)
           .filter((id): id is string => typeof id === 'string' && id.length > 0),
       )
+      const sourceIds = new Set(
+        source
+          .map((record) => record.header?.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0 && !subagentIds.has(id)),
+      )
       let complete = true
 
-      // ③ 孤儿删除：DB 有而源列表无
+      // ③ 孤儿删除：DB 有而源列表无（含本轮被排除的子代理会话）
       for (const indexedId of this.index.listSessionIds()) {
         if (!sourceIds.has(indexedId)) {
+          if (subagentIds.has(indexedId)) {
+            try {
+              this.index.removeSession(indexedId)
+            } catch {
+              complete = false
+            }
+            continue
+          }
           try {
             this.index.removeSession(indexedId)
           } catch {

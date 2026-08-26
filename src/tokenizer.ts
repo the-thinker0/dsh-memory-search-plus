@@ -8,6 +8,8 @@
  *  - token 不含标点/空白/FTS 元字符；不重复；空串/纯空白 → []
  */
 
+import { MAX_FTS_SOURCE_CHARS } from './types.ts'
+
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u
 
 const SEGMENTER = new Intl.Segmenter('zh', { granularity: 'word' })
@@ -65,7 +67,8 @@ function collectTokens(input: string, includeCjkSingles: boolean): string[] {
  */
 export function tokenize(input: string): string[] {
   if (typeof input !== 'string' || input.length === 0) return []
-  return collectTokens(input, true)
+  const bounded = input.length > MAX_FTS_SOURCE_CHARS ? input.slice(0, MAX_FTS_SOURCE_CHARS) : input
+  return collectTokens(bounded, true)
 }
 
 /**

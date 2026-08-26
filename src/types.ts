@@ -185,10 +185,11 @@ export function requiresSurfaceRebuild(event: unknown): boolean {
 export const MAX_TEXT = 4000
 /** Bound hostile/accidental paste-sized queries before Intl.Segmenter/FTS. */
 export const MAX_QUERY_CHARS = 1024
-/** A single tool result must not monopolize the process or grow SQLite
- * without bound. One million UTF-16 code units still preserves a generous
- * searchable prefix while placing a deterministic ceiling on per-row work. */
-export const MAX_INDEX_TEXT_CHARS = 1_000_000
+/** Stored per-doc text cap. Snippets only need 4000 chars; FTS tokenize uses
+ * the first 8192. Keeping 1M-char blobs in SQLite was a rebuild stall. */
+export const MAX_INDEX_TEXT_CHARS = 16_384
+/** FTS tokenize input cap. CJK singles + bigrams are O(n) unique tokens. */
+export const MAX_FTS_SOURCE_CHARS = 8_192
 export const SNIPPET_RADIUS = 120
 export const RECALL_LIMIT = 300
 export const DEFAULT_SEARCH_LIMIT = 100

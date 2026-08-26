@@ -86,6 +86,18 @@ function resolveDatabaseSync(sqliteModule: unknown): DatabaseCtor | null {
   return null
 }
 
+function applySqlitePragmas(db: SqliteDatabase): void {
+  db.exec('PRAGMA journal_mode=WAL')
+  db.exec('PRAGMA synchronous=NORMAL')
+  db.exec('PRAGMA temp_store=MEMORY')
+  db.exec('PRAGMA cache_size=-16000')
+  try {
+    db.exec('PRAGMA mmap_size=268435456')
+  } catch {
+    /* optional on some builds */
+  }
+}
+
 function defaultDbPath(): string {
   return DEFAULT_DB_PATH
 }
@@ -234,8 +246,7 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
   let db: SqliteDatabase | undefined
   try {
     db = new DatabaseSync(dbPath)
-    db.exec('PRAGMA journal_mode=WAL')
-    db.exec('PRAGMA synchronous=NORMAL')
+    applySqlitePragmas(db)
     ensureSchema(db)
   } catch (error) {
     closeSqlite(db)
@@ -245,8 +256,7 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
         const backupPath = backupSqliteFiles(dbPath)
         warn(`[memory-search] SQLite 打开失败，坏库已备份为 ${backupPath}（含 wal/shm），重建文件库`)
         db = new DatabaseSync(dbPath)
-        db.exec('PRAGMA journal_mode=WAL')
-        db.exec('PRAGMA synchronous=NORMAL')
+        applySqlitePragmas(db)
         ensureSchema(db)
       } catch (retryError) {
         closeSqlite(db)

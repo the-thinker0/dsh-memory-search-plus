@@ -53,9 +53,13 @@ export function contentText(content: unknown): string {
   return joinText(parts)
 }
 
-/** dsh 会话 UI：`user/message` 且 `source.kind !== 'user'` 是注入上下文
- * （子 Agent 任务、skill、会话召回、压缩摘要），不是人打的字。
- * 缺 source 的旧日志按真人发言处理。 */
+/** 真人发言判定（用户验收实测裁定）：`user/message` 且 `source.kind === 'user'`
+ * 严格相等。实测注入消息的 source 形状（全部排除）：
+ *  - {kind:'subagent-settled', form:'notice'}  子代理完成通知
+ *  - {kind:'plugin', plugin:'dsh-agent-teams'} 团队消息
+ *  - {kind:'plugin', plugin:'@deepseek-ai/dsh-system-prompt'} 系统上下文快照
+ *  - {kind:'skill-catalog'} / {kind:'plugin', plugin:'user-approval'} 等
+ * 缺 source 的旧日志按真人发言处理（防御）。 */
 export function isHumanUserMessage(event: SessionEvent): boolean {
   if (event.type !== 'user/message') return false
   const source = event.data?.source
@@ -133,19 +137,88 @@ export function anchorKeyFor(event: SessionEvent): string | null {
 }
 
 /**
+ * Local equivalent of dsh `foldSurface` for a raw session log:
+ * `surfaceOp.replace` / `sourceEventSeqs` mark the old range shadowed;
+ * `tool/call` stays log-only (even inside a replaced range); everything
+ * else is current. Lets rebuild skip the second `filterEvents` persistence
+ * read, which serializes on the same session id.
+ */
+export function foldRawEventSurfaces(events: readonly SessionEvent[]): Map<number, Surface> {
+  let maxSeq = -1
+  for (const event of events) {
+    if (event !== null && typeof event === 'object' && Number.isSafeInteger(event.seq)) {
+      maxSeq = Math.max(maxSeq, event.seq!)
+    }
+  }
+  const ranges: Array<[number, number]> = []
+  const replaced = new Set<number>()
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    const op = event.surfaceOp
+    if (op !== null && typeof op === 'object') {
+      const rec = op as { op?: unknown; start?: unknown; end?: unknown }
+      if (
+        rec.op === 'replace' &&
+        Number.isSafeInteger(rec.start) &&
+        Number.isSafeInteger(rec.end)
+      ) {
+        const lo = Math.min(rec.start as number, rec.end as number)
+        const hi = Math.max(rec.start as number, rec.end as number)
+        // start/end are event seqs. Never iterate lo..hi — a timestamp-like
+        // span would lock the event loop for minutes.
+        if (lo >= 0 && hi <= maxSeq) ranges.push([lo, hi])
+      }
+    }
+    const seqs = event.sourceEventSeqs
+    if (Array.isArray(seqs)) {
+      for (const seq of seqs) {
+        if (typeof seq === 'number' && Number.isSafeInteger(seq)) replaced.add(seq)
+      }
+    }
+  }
+  const inReplacedRange = (seq: number): boolean => {
+    if (replaced.has(seq)) return true
+    for (const [lo, hi] of ranges) {
+      if (seq >= lo && seq <= hi) return true
+    }
+    return false
+  }
+  const surfaces = new Map<number, Surface>()
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    if (!Number.isSafeInteger(event.seq) || event.seq! < 0) continue
+    const seq = event.seq!
+    if (event.type === 'tool/call') {
+      surfaces.set(seq, 'log-only')
+      continue
+    }
+    surfaces.set(seq, inReplacedRange(seq) ? 'shadowed' : 'current')
+  }
+  return surfaces
+}
+
+/**
  * Build index rows from a raw event log (readFrom / readSession).
  * Used by the fast rebuild path so we do not also call filterEvents —
  * those two persistence reads serialize on the same session id.
+ * Surfaces are folded from the log unless an explicit override is passed
+ * (incremental live events are always `current`).
  */
 export function buildIndexRecordsFromEvents(
   sessionId: string,
   events: readonly SessionEvent[],
-  surface: Surface = 'current',
+  surface?: Surface,
 ): IndexRecord[] {
+  const folded = surface === undefined ? foldRawEventSurfaces(events) : null
   const records: IndexRecord[] = []
   for (const event of events) {
     if (event === null || typeof event !== 'object') continue
     if (!Number.isSafeInteger(event.seq) || event.seq! < 0) continue
+    const eventSurface = folded?.get(event.seq!) ?? surface ?? 'current'
+    // Shadowed rows are dropped on rebuild anyway; extracting their (often
+    // huge) tool/assistant payloads is what made compacted-session rebuilds
+    // slower than the old filterEvents path.
+    if (eventSurface === 'shadowed') continue
     const text = extractSessionEventText(event)
     if (text.length === 0) continue
     const bounded = text.length > MAX_INDEX_TEXT_CHARS ? text.slice(0, MAX_INDEX_TEXT_CHARS) : text
@@ -154,7 +227,7 @@ export function buildIndexRecordsFromEvents(
       seq: event.seq!,
       type: event.type,
       time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now(),
-      surface,
+      surface: eventSurface,
       text: bounded,
       anchorKey: anchorKeyFor(event),
     })

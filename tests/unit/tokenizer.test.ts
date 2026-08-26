@@ -112,4 +112,13 @@ describe.skipIf(notLoaded(loaded))('tokenizer (src/tokenizer.ts)', () => {
       });
     });
   });
+
+  it('超长输入只对前缀分词，尾部独有英文不会进入 token', () => {
+    const tok = (s: string) => (loaded.mod as any).tokenize(s);
+    const uniqueTail = 'uniquetailxyz';
+    const tokens = tok('测'.repeat(12_000) + uniqueTail);
+    expect(tokens).not.toContain(uniqueTail);
+    expect(tokens).toContain('测');
+    expect(tokens).toContain('测测');
+  });
 });
