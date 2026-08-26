@@ -8,7 +8,7 @@
  *  - `shell.overlay`: the ChatGPT/VSCode-style search panel — powered by
  *    the host RPC methods `memory-search/search` / `memory-search/status`,
  *    registered with id `memory-search-overlay`; closed by default.
- *  - `settings.section`: index status + reindex action.
+ *  - `settings.section`: index status, database path, and reindex action.
  *
  * Global shortcut: Ctrl/Cmd+Shift+F toggles the panel (installed through
  * ctx.effect so the plugin fiber owns it).
@@ -73,6 +73,15 @@ const zh = {
   'settings.storage': '索引磁盘 {used} MiB · 逻辑预算 {limit} MiB',
   'settings.coverageSince': '覆盖自 {date}',
   'settings.pruned': '已淘汰 {n} 条旧索引',
+  'settings.dbPath': '索引存放位置',
+  'settings.dbPathHint': '填写目录或 .db 文件的绝对路径。保存后会在新位置打开（空库则重建）索引；原文件不会自动搬迁。支持 ~。',
+  'settings.dbPathPlaceholder': '/path/to/memory-search/index.db',
+  'settings.dbPathSave': '保存路径',
+  'settings.dbPathSaving': '切换中…',
+  'settings.dbPathSaved': '已切换索引路径，正在加载…',
+  'settings.dbPathUnchanged': '已是当前路径',
+  'settings.dbPathFailed': '无法保存索引路径',
+  'settings.dbPathDefault': '恢复默认',
 } as const
 
 const en = {
@@ -121,6 +130,15 @@ const en = {
   'settings.storage': 'Index disk {used} MiB · logical budget {limit} MiB',
   'settings.coverageSince': 'coverage since {date}',
   'settings.pruned': '{n} old index entries evicted',
+  'settings.dbPath': 'Index database location',
+  'settings.dbPathHint': 'Absolute path to a directory or .db file. Saving opens (or rebuilds) the index at the new location; the old file is not moved. ~ is expanded.',
+  'settings.dbPathPlaceholder': '/path/to/memory-search/index.db',
+  'settings.dbPathSave': 'Save path',
+  'settings.dbPathSaving': 'Switching…',
+  'settings.dbPathSaved': 'Index path updated; loading…',
+  'settings.dbPathUnchanged': 'Already using this path',
+  'settings.dbPathFailed': 'Could not save the index path',
+  'settings.dbPathDefault': 'Restore default',
 } as const
 
 /**
@@ -143,6 +161,7 @@ function mountedMemorySearch(ctx: { get?: (name: string) => unknown }): RemoteMe
     || typeof face.search !== 'function'
     || typeof face.status !== 'function'
     || typeof face.reindex !== 'function'
+    || typeof face.setDbPath !== 'function'
   ) {
     throw new Error('memorySearch remote did not mount')
   }
@@ -196,7 +215,7 @@ export async function apply(ctx: any): Promise<void> {
     }),
   }, SearchPanel))
 
-  // Settings page: index status + rebuild.
+  // Settings page: index status, path, and rebuild.
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section',
     id: 'memory-search-settings',

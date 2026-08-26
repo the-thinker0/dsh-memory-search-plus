@@ -15,7 +15,7 @@ This repository is tagged with the [`dsh-plugin`](https://github.com/topics/dsh-
 - **ChatGPT/VSCode-style UI.** A "find in conversations" pill in the wide sidebar opens a floating results panel with role filters (All / User / Agent / Tool). Open it with the pill or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>.
 - **Incremental indexing.** New events are appended to the index as they arrive; compaction checkpoints rebuild only their session; removed sessions are deleted. Settings shows rebuild progress. A startup and every-5-minute background reconcile keeps the index consistent. Branch/fork conversations are indexed; true subagent sessions (`origin=subagent`) are not.
 - **Compact and bounded.** Schema v3 uses contentless FTS (no duplicated document copy inside FTS), `detail=none`, and a separate document table. User/Agent messages index up to 8 Ki characters; tool output indexes a balanced 4 Ki head/tail preview and is labelled as such in results.
-- **Runs fully locally.** The WAL database lives at `${DSH_HOME}/storages/memory-search/index.db` with a default 1 GiB logical budget. At the budget only the oldest derived rows are evicted—never source conversations. Settings reports disk use, coverage start, and eviction count. No network calls or telemetry are used.
+- **Runs fully locally.** By default the WAL database lives at `${DSH_HOME}/storages/memory-search/index.db`. Settings can point it at another directory or `.db` file; `DSH_MEMORY_SEARCH_DB` does the same without the UI. Default logical budget is 1 GiB. At the budget only the oldest derived rows are evicted—never source conversations. Settings reports disk use, coverage start, and eviction count. No network calls or telemetry are used.
 
 ## Performance targets
 
@@ -32,6 +32,8 @@ Measured numbers from the bundled benchmark (`scripts/bench.mjs`) are recorded i
 - Default: 1 GiB.
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=<MiB>` changes the limit (64–16384 MiB).
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=0` explicitly selects an unlimited index.
+- Settings can choose the index database path (a directory or `.db` file). The choice is stored at `${DSH_HOME}/storages/memory-search/location.json` so the plugin can still find it after the file is moved.
+- `DSH_MEMORY_SEARCH_DB=<absolute path>` is used when there is no UI override.
 
 The index is a derivative cache. Eviction never modifies DSH session files; a manual rebuild rereads the source and converges to the configured budget again.
 
@@ -83,7 +85,7 @@ The **host API contract** — module interfaces (`tokenize`, `extractSessionEven
 
 ## Privacy
 
-Everything is local: session events are read from local DSH storage into a bounded SQLite derivative. The plugin registers no network calls, analytics, telemetry, or external CDN assets. SQLite/FTS secure deletion is enabled, and only the newest corrupt-index backup generation is retained.
+Everything is local: session events are read from local DSH storage into a bounded SQLite derivative. The index file stays on the machine you choose (default under `DSH_HOME`, or a path set in Settings / `DSH_MEMORY_SEARCH_DB`). The plugin registers no network calls, analytics, telemetry, or external CDN assets. SQLite/FTS secure deletion is enabled, and only the newest corrupt-index backup generation is retained.
 
 ## Status
 

@@ -57,6 +57,10 @@ export interface IndexStatus {
   readonly storageLimitBytes: number | null
   readonly prunedDocs: number
   readonly coverageSince: number | null
+  /** Absolute path of the live SQLite file; null when the host omitted it. */
+  readonly dbPath: string | null
+  /** Default path the plugin would use without an override. */
+  readonly defaultDbPath: string | null
 }
 
 /**
@@ -70,9 +74,10 @@ export interface RemoteMemorySearch {
   search(args: { query: string; limit?: number; role?: 'all' | 'user' | 'assistant' | 'tool' }): Promise<unknown>
   status(): Promise<unknown>
   reindex(): Promise<unknown>
+  setDbPath(args: { path: string }): Promise<unknown>
 }
 
-export type RemoteMethod = 'search' | 'status' | 'reindex'
+export type RemoteMethod = 'search' | 'status' | 'reindex' | 'setDbPath'
 
 /**
  * The gateway client face returns `{ ok: true, value: <host json> }`. Host
@@ -98,6 +103,8 @@ export async function callRemote(remote: RemoteMemorySearch, method: RemoteMetho
       return unwrapRemotePayload(await remote.status())
     case 'reindex':
       return unwrapRemotePayload(await remote.reindex())
+    case 'setDbPath':
+      return unwrapRemotePayload(await remote.setDbPath(args as { path: string }))
   }
 }
 
@@ -186,6 +193,27 @@ export function normalizeSearch(payload: unknown): SearchResult {
   return { hits, error: null, errorCode: null, truncated: record.truncated === true }
 }
 
+export function emptyIndexStatus(overrides: Pick<IndexStatus, 'phase'> & Partial<IndexStatus> = { phase: 'unknown' }): IndexStatus {
+  return {
+    message: null,
+    indexedSessions: null,
+    indexedMessages: null,
+    rebuildCurrent: null,
+    rebuildTotal: null,
+    storageBytes: null,
+    storageLimitBytes: null,
+    prunedDocs: 0,
+    coverageSince: null,
+    dbPath: null,
+    defaultDbPath: null,
+    ...overrides,
+  }
+}
+
+function asDbPath(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
 /** Normalize a `memory-search/status` payload into an IndexStatus.
  *
  * Contract §6.2 shape is resolved first:
@@ -202,11 +230,7 @@ export function normalizeSearch(payload: unknown): SearchResult {
  */
 export function normalizeStatus(payload: unknown): IndexStatus {
   if (payload === null || typeof payload !== 'object') {
-    return {
-      phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
-      rebuildCurrent: null, rebuildTotal: null, storageBytes: null,
-      storageLimitBytes: null, prunedDocs: 0, coverageSince: null,
-    }
+    return emptyIndexStatus({ phase: 'unknown' })
   }
   const record = payload as {
     ok?: unknown; phase?: unknown; status?: unknown; message?: unknown; error?: unknown;
@@ -215,21 +239,11 @@ export function normalizeStatus(payload: unknown): IndexStatus {
     indexedSessions?: unknown; indexedMessages?: unknown; indexedDocs?: unknown;
     rebuildCurrent?: unknown; rebuildTotal?: unknown;
     storageBytes?: unknown; storageLimitBytes?: unknown; prunedDocs?: unknown; coverageSince?: unknown;
+    dbPath?: unknown; defaultDbPath?: unknown;
   }
   if (record.ok === false) {
     const failure = errorOf(record)
-    return {
-      phase: 'error',
-      message: failure.message,
-      indexedSessions: null,
-      indexedMessages: null,
-      rebuildCurrent: null,
-      rebuildTotal: null,
-      storageBytes: null,
-      storageLimitBytes: null,
-      prunedDocs: 0,
-      coverageSince: null,
-    }
+    return emptyIndexStatus({ phase: 'error', message: failure.message })
   }
   // Contract-first boolean mapping; alternate shape only when the contract
   // keys are absent entirely.
@@ -272,5 +286,7 @@ export function normalizeStatus(payload: unknown): IndexStatus {
     storageLimitBytes: typeof record.storageLimitBytes === 'number' ? record.storageLimitBytes : null,
     prunedDocs: typeof record.prunedDocs === 'number' ? Math.max(0, Math.floor(record.prunedDocs)) : 0,
     coverageSince: typeof record.coverageSince === 'number' ? record.coverageSince : null,
+    dbPath: asDbPath(record.dbPath),
+    defaultDbPath: asDbPath(record.defaultDbPath),
   }
 }

@@ -122,7 +122,9 @@ SQLite 参数：WAL、`synchronous=NORMAL`、16 MiB page cache、256 MiB mmap（
 
 ## 9. RPC 与 Client
 
-Host 暴露 `search`、`status`、`reindex` 三个纯 JSON Remote 方法。`status` 包含：文档/会话计数、构建进度、物理存储字节、逻辑预算、淘汰数和覆盖起点。
+Host 暴露 `search`、`status`、`reindex`、`setDbPath` 四个纯 JSON Remote 方法。`status` 包含：文档/会话计数、构建进度、物理存储字节、逻辑预算、淘汰数、覆盖起点，以及当前/默认数据库路径。
+
+索引路径解析顺序：设置页写入的 `${DSH_HOME}/storages/memory-search/location.json` → 环境变量 `DSH_MEMORY_SEARCH_DB` → 插件配置 `dbPath` → 默认 `${DSH_HOME}/storages/memory-search/index.db`。切换路径会关掉旧库、打开新路径并走启动流程（空库全量重建，已有库 reconcile）；旧文件不会自动搬迁。
 
 标题仅在 RPC 返回前调用 `readTitleSnapshots` 升级并做短期内存缓存，不写数据库。Client 按 session 分组结果，通过 anchor key 打开目标消息；不可定位事件仍展示为静态命中。
 

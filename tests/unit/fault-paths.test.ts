@@ -37,6 +37,13 @@ describe.skipIf(notLoaded(indexerMod))('故障路径：rowid 分配与错误分�
     expect(isTransientSqliteError(null)).toBe(false)
   })
 
+  it('磁盘满/权限错误视为非损坏，损坏文件不视为环境限制', () => {
+    const isNonCorruptOpenError = mod.isNonCorruptOpenError as (error: unknown) => boolean
+    expect(isNonCorruptOpenError(Object.assign(new Error('database or disk is full'), { code: 'SQLITE_FULL' }))).toBe(true)
+    expect(isNonCorruptOpenError(Object.assign(new Error('permission denied'), { code: 'EACCES' }))).toBe(true)
+    expect(isNonCorruptOpenError(new Error('file is not a database'))).toBe(false)
+  })
+
   it('rowid 分配：正常落在分钟桶内', () => {
     const t = Date.parse('2026-01-01T00:00:00Z')
     const homeBucket = Math.floor(t / TIME_BUCKET_MS)
@@ -113,6 +120,30 @@ describe.skipIf(sqliteMod === null)('故障路径：真实 node:sqlite（busy/�
     }
   })
 
+  it('打开遇到磁盘满：不备份改名，降级内存索引', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ms-full-'))
+    const dbPath = join(dir, 'index.db')
+    class FullDiskDb {
+      constructor() {
+        throw Object.assign(new Error('database or disk is full'), { code: 'SQLITE_FULL' })
+      }
+    }
+    const { warnings, warn } = makeWarn()
+    const idx = createSearchIndex({
+      dbPath,
+      sqliteModule: FullDiskDb,
+      warn,
+      maxIndexBytes: 1 << 20,
+    })
+    try {
+      expect(idx.degraded).toBe(true)
+      expect(readdirSync(dir).filter((n) => n.startsWith('index.db.bak-'))).toHaveLength(0)
+      expect(warnings.some((m) => m.includes('环境限制') || m.includes('disk is full'))).toBe(true)
+    } finally {
+      idx.close()
+    }
+  })
+
   it('legacy 单分钟超过 65536 条：原地空库重建，不误判坏库', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ms-crowd-'))
     const dbPath = join(dir, 'index.db')
@@ -151,6 +182,35 @@ describe.skipIf(sqliteMod === null)('故障路径：真实 node:sqlite（busy/�
         },
       ])
       expect(idx.search('crowded').hits.length).toBe(1)
+    } finally {
+      idx.close()
+    }
+  })
+
+  it('legacy 0 分钟与 1 分钟合并进同一 rowid 桶时不 UNIQUE 冲突、不改名备份', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ms-bucket0-'))
+    const dbPath = join(dir, 'index.db')
+    const seed = new DatabaseSync(dbPath)
+    try {
+      seed.exec(
+        'CREATE VIRTUAL TABLE ftsevents USING fts5(' +
+          'tokens, text, session_id, seq, type, time, surface, anchor_key)',
+      )
+      seed.exec(
+        'INSERT INTO ftsevents(tokens,text,session_id,seq,type,time,surface,anchor_key) VALUES ' +
+          "('alpha','alpha','s',1,'user/message',1000,'current',NULL)," +
+          "('bravo','bravo','s',2,'user/message',60000,'current',NULL)",
+      )
+    } finally {
+      seed.close()
+    }
+    const idx = createSearchIndex({ dbPath })
+    try {
+      expect(idx.degraded).toBe(false)
+      expect(idx.status().indexedDocs).toBe(2)
+      expect(readdirSync(dir).filter((n) => n.startsWith('index.db.bak-'))).toHaveLength(0)
+      expect(idx.search('alpha').hits.length).toBe(1)
+      expect(idx.search('bravo').hits.length).toBe(1)
     } finally {
       idx.close()
     }
@@ -206,6 +266,47 @@ describe.skipIf(sqliteMod === null)('故障路径：真实 node:sqlite（busy/�
       expect(idx.search('tail-59').hits.length).toBe(1)
       expect(idx.search('tail-0').hits.length).toBe(0)
       expect(warnings.some((m) => m.includes('已淘汰'))).toBe(true)
+    } finally {
+      idx.close()
+    }
+  })
+
+  it('内存降级整会话重建会扣回旧字节，不虚高预算', () => {
+    const idx = createSearchIndex({
+      dbPath: ':memory:',
+      sqliteModule: null,
+      warn: () => {},
+      maxIndexBytes: 80_000,
+    })
+    try {
+      const bulky = Array.from({ length: 20 }, (_, i) => ({
+        sessionId: 's',
+        seq: i,
+        type: 'user/message',
+        time: 1000 + i,
+        surface: 'current' as const,
+        anchorKey: null,
+        text: 'y'.repeat(400) + ` old-${i}`,
+      }))
+      idx.upsertRecords(bulky)
+      const before = idx.status().storageBytes as number
+      idx.upsertRecords(
+        [{
+          sessionId: 's',
+          seq: 0,
+          type: 'user/message',
+          time: 2000,
+          surface: 'current',
+          anchorKey: null,
+          text: 'only-new-row',
+        }],
+        ['s'],
+      )
+      const after = idx.status().storageBytes as number
+      expect(after).toBeLessThan(before)
+      expect(idx.status().indexedDocs).toBe(1)
+      expect(idx.search('only-new-row').hits.length).toBe(1)
+      expect(idx.search('old-0').hits.length).toBe(0)
     } finally {
       idx.close()
     }

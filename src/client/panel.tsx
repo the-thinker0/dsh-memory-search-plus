@@ -17,6 +17,7 @@ import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import {
   callRemote,
+  emptyIndexStatus,
   normalizeSearch,
   normalizeStatus,
   type IndexStatus,
@@ -202,11 +203,7 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
   const overlay = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot)
   const [query, setQuery] = useState('')
   const [state, setState] = useState<SearchState>({ kind: 'idle' })
-  const [status, setStatus] = useState<IndexStatus>({
-    phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
-    rebuildCurrent: null, rebuildTotal: null, storageBytes: null,
-    storageLimitBytes: null, prunedDocs: 0, coverageSince: null,
-  })
+  const [status, setStatus] = useState<IndexStatus>(emptyIndexStatus())
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('user')
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -283,11 +280,7 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
         const next = normalizeStatus(payload)
         setStatus(next)
       } catch {
-        if (alive) setStatus({
-          phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
-          rebuildCurrent: null, rebuildTotal: null, storageBytes: null,
-          storageLimitBytes: null, prunedDocs: 0, coverageSince: null,
-        })
+        if (alive) setStatus(emptyIndexStatus())
       } finally {
         inFlight = false
       }

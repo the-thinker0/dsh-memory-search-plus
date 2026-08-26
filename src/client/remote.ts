@@ -44,5 +44,6 @@ export const MEMORY_SEARCH_REMOTE = {
     endpoint('search', [{ name: 'request', wire: 'request' }]),
     endpoint('status', []),
     endpoint('reindex', []),
+    endpoint('setDbPath', [{ name: 'request', wire: 'request' }]),
   ],
 }

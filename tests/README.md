@@ -160,16 +160,22 @@ export function snippetView(hit): { text: string; spans: [number, number][] }
   // 宿主 snippet 仅在空 text/无 spans 时使用，不作为对齐基准（final contract：hit 不带 snippet 窗口元数据）
 // rpc.tsx
 // rpc.tsx（Remote 通道）
-export type RemoteMethod = 'search' | 'status' | 'reindex'
-export interface RemoteMemorySearch { search(args: { query: string; limit?: number }): Promise<unknown>; status(): Promise<unknown>; reindex(): Promise<unknown> }
+export type RemoteMethod = 'search' | 'status' | 'reindex' | 'setDbPath'
+export interface RemoteMemorySearch {
+  search(args: { query: string; limit?: number }): Promise<unknown>
+  status(): Promise<unknown>
+  reindex(): Promise<unknown>
+  setDbPath(args: { path: string }): Promise<unknown>
+}
 export async function callRemote(remote: RemoteMemorySearch, method: RemoteMethod, args?: unknown): Promise<unknown>
-  // 分发到 remote.search(args)/status()/reindex()；远端拒绝原样传播（不吞错）；无默认分支
+  // 分发到 remote.search(args)/status()/reindex()/setDbPath({path})；远端拒绝原样传播（不吞错）；无默认分支
 export function normalizeSearch(payload: unknown): SearchResult
   // ok=false→error（含 errorCode）；null/空 anchorKey 保留（''），sessionId==='' 丢弃；畸形 span 过滤；
   // snippet 缺省回退 text；matchCount 缺省 1
 export function normalizeStatus(payload: unknown): IndexStatus
   // ok=false→error；degraded→degraded；building→indexing；ready→ready；
   // ready=false 且非 degraded → indexing（“索引初始化中”）；无契约字段→unknown（备用 phase/status 拼写兜底）
+  // 透传 dbPath / defaultDbPath（缺省为 null）
 ```
 
 > host 契约与 client 契约的衔接点：host 返回 `spans`（相对 text）+ `snippet`（±120 窗口）；client 用自己的 `snippetView` 从 text+spans 重推导显示窗口（同一 ±120 公式），不依赖 snippet 对齐。`matchCount` = 响应 text 上合并后 span 数。

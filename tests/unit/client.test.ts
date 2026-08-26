@@ -190,8 +190,12 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
       const r = normalizeStatus({
         ready: true, building: false, degraded: false,
         storageBytes: 123, storageLimitBytes: 456, prunedDocs: 7, coverageSince: 1000,
+        dbPath: '/data/index.db', defaultDbPath: '/home/u/.dsh/storages/memory-search/index.db',
       });
-      expect(r).toMatchObject({ storageBytes: 123, storageLimitBytes: 456, prunedDocs: 7, coverageSince: 1000 });
+      expect(r).toMatchObject({
+        storageBytes: 123, storageLimitBytes: 456, prunedDocs: 7, coverageSince: 1000,
+        dbPath: '/data/index.db', defaultDbPath: '/home/u/.dsh/storages/memory-search/index.db',
+      });
     });
     it('ready=false 且非 degraded → indexing（“索引初始化中”）', () => {
       expect(normalizeStatus({ ready: false, building: false, degraded: false }).phase).toBe('indexing');
@@ -205,6 +209,7 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
         search: async (args: unknown) => { calls.push({ name: 'search', args }); return { ok: true, hits: [], truncated: false }; },
         status: async () => { calls.push({ name: 'status', args: undefined }); return { ok: true }; },
         reindex: async () => { calls.push({ name: 'reindex', args: undefined }); return { ok: true, started: true }; },
+        setDbPath: async (args: unknown) => { calls.push({ name: 'setDbPath', args }); return { ok: true, dbPath: '/tmp/x.db' }; },
       };
       const result = await callRemote(remote, 'search', { query: '聊天记录', limit: 5 });
       expect(calls).toEqual([{ name: 'search', args: { query: '聊天记录', limit: 5 } }]);
@@ -217,6 +222,7 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
         search: async () => { throw new Error('unexpected'); },
         status: async () => { calls.push({ name: 'status', args: undefined }); return { ok: true, ready: true }; },
         reindex: async () => { calls.push({ name: 'reindex', args: undefined }); return { ok: true, started: true }; },
+        setDbPath: async () => { throw new Error('unexpected'); },
       };
       await callRemote(remote, 'status');
       await callRemote(remote, 'reindex');
@@ -228,6 +234,7 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
         search: async () => { throw new Error('boom'); },
         status: async () => ({ ok: true }),
         reindex: async () => ({ ok: true }),
+        setDbPath: async () => ({ ok: true }),
       };
       await expect(callRemote(remote, 'search', { query: 'x' })).rejects.toThrow('boom');
     });
@@ -238,12 +245,26 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
         search: async () => ({ ok: true, value: host }),
         status: async () => ({ ok: true, value: { ok: true, ready: true, indexedSessions: 2, indexedDocs: 9, building: false, degraded: false } }),
         reindex: async () => ({ ok: true, value: { ok: true, started: true } }),
+        setDbPath: async () => ({ ok: true, value: { ok: true, dbPath: '/tmp/x.db', started: true } }),
       };
       expect(await callRemote(remote, 'search', { query: 'x' })).toEqual(host);
       expect(await callRemote(remote, 'status')).toEqual({
         ok: true, ready: true, indexedSessions: 2, indexedDocs: 9, building: false, degraded: false,
       });
       expect(await callRemote(remote, 'reindex')).toEqual({ ok: true, started: true });
+    });
+
+    it('setDbPath 分发到 remote.setDbPath 并透传路径', async () => {
+      const calls: Array<{ name: string; args: unknown }> = [];
+      const remote = {
+        search: async () => { throw new Error('unexpected'); },
+        status: async () => ({ ok: true }),
+        reindex: async () => ({ ok: true }),
+        setDbPath: async (args: unknown) => { calls.push({ name: 'setDbPath', args }); return { ok: true, dbPath: '/data/index.db', started: true }; },
+      };
+      const result = await callRemote(remote, 'setDbPath', { path: '/data/index.db' });
+      expect(calls).toEqual([{ name: 'setDbPath', args: { path: '/data/index.db' } }]);
+      expect(result).toEqual({ ok: true, dbPath: '/data/index.db', started: true });
     });
   });
 
@@ -265,6 +286,7 @@ describe.skipIf(notLoaded(clientMod))('client apply：槽位 inject 不得读 ct
       search: async () => ({ ok: true, hits: [] }),
       status: async () => ({ ok: true, ready: true }),
       reindex: async () => ({ ok: true, started: true }),
+      setDbPath: async () => ({ ok: true, dbPath: '/tmp/index.db' }),
     };
     const injected: unknown[] = [];
     const ctx = {

@@ -29,6 +29,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createSearchIndex, upsertRecordsCooperatively } from './indexer.ts'
+import {
+  defaultIndexDbPath,
+  ensureIndexDbDirectory,
+  normalizeUserDbPath,
+  resolveIndexDbPath,
+  writePersistedDbPath,
+} from './db-path.ts'
 import { boundIndexText } from './index-text.ts'
 import { anchorKeyFor, buildIndexRecordsFromEvents, extractSessionEventText, isHumanUserMessage } from './extract.ts'
 import { parseSearchRole } from './search.ts'
@@ -53,6 +60,11 @@ import {
 export const name = 'memory-search'
 
 export const inject: readonly string[] = []
+
+/** Optional Cordis plugin config. Settings-page path overrides this. */
+export interface PluginConfig {
+  dbPath?: string
+}
 
 // 供基准脚本（scripts/bench.mjs --impl lib/index.js）直接驱动真实实现。
 export { createSearchIndex, upsertRecordsCooperatively } from './indexer.ts'
@@ -238,13 +250,14 @@ export async function upgradeTitlesWith(
 }
 
 /**
- * memory-search 远程服务：memory-search/search|status|reindex 三个纯 JSON 方法
+ * memory-search 远程服务：memory-search/search|status|reindex|setDbPath 纯 JSON 方法
  * （wire 命名空间默认 = serviceKey 'memorySearch'）。
  */
 class MemorySearchRemoteService extends TypertRemoteService {
   static inject: readonly string[] = []
 
-  private readonly index: SearchIndex
+  private index: SearchIndex
+  private dbPath: string
   private building = false
   private rebuildingAll = false
   private reconciling = false
@@ -268,9 +281,12 @@ class MemorySearchRemoteService extends TypertRemoteService {
   private sessionGraphAt = 0
   private sessionGraphInflight: Promise<void> | null = null
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: PluginConfig = {}) {
     super(ctx, 'memorySearch')
-    this.index = createSearchIndex()
+    this.dbPath = resolveIndexDbPath(
+      typeof config.dbPath === 'string' ? { configPath: config.dbPath } : {},
+    )
+    this.index = createSearchIndex({ dbPath: this.dbPath })
 
     ctx.effect(() => {
       const subscribe = (
@@ -1109,6 +1125,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
         coverageSince: status.coverageSince ?? null,
         rebuildCurrent: this.rebuildProgress?.current ?? null,
         rebuildTotal: this.rebuildProgress?.total ?? null,
+        dbPath: this.dbPath,
+        defaultDbPath: defaultIndexDbPath(),
       }
     } catch (error) {
       return {
@@ -1133,6 +1151,85 @@ class MemorySearchRemoteService extends TypertRemoteService {
       this.rebuildingAll = true
       this.runBackground('manual reindex', () => this.rebuildAll({ alreadyClaimed: true }))
       return { ok: true, started: true }
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: 'E_INTERNAL',
+          message: error instanceof Error ? error.message : String(error),
+        },
+      }
+    }
+  }
+
+  async setDbPath(request: unknown): Promise<unknown> {
+    try {
+      if (this.closed) {
+        return { ok: false, error: { code: 'E_NOT_READY', message: '索引服务已关闭' } }
+      }
+      if (this.building || this.rebuildingAll || this.starting || this.reconciling) {
+        return { ok: false, error: { code: 'E_BUSY', message: '索引正在构建，请稍后再改路径' } }
+      }
+      const raw = request !== null && typeof request === 'object'
+        ? (request as { path?: unknown }).path
+        : request
+      if (typeof raw !== 'string') {
+        return { ok: false, error: { code: 'E_INVALID', message: '请提供路径' } }
+      }
+      const normalized = normalizeUserDbPath(raw)
+      if (!normalized.ok) {
+        return { ok: false, error: { code: 'E_INVALID', message: normalized.error } }
+      }
+      if (normalized.path === this.dbPath) {
+        return { ok: true, dbPath: this.dbPath, started: false, unchanged: true }
+      }
+      const prepared = ensureIndexDbDirectory(normalized.path)
+      if (!prepared.ok) {
+        return { ok: false, error: { code: 'E_IO', message: `无法创建目录: ${prepared.error}` } }
+      }
+      const previousPath = this.dbPath
+      const previousIndex = this.index
+      try {
+        writePersistedDbPath(normalized.path)
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            code: 'E_IO',
+            message: error instanceof Error ? error.message : String(error),
+          },
+        }
+      }
+      const next = createSearchIndex({ dbPath: normalized.path })
+      if (next.degraded && !previousIndex.degraded) {
+        try {
+          next.close()
+        } catch {
+          /* ignore */
+        }
+        try {
+          writePersistedDbPath(previousPath)
+        } catch {
+          /* keep trying the new path on next startup if revert fails */
+        }
+        return { ok: false, error: { code: 'E_IO', message: '无法在该路径创建索引，已保持原位置' } }
+      }
+      if (this.flushTimer !== null) {
+        clearTimeout(this.flushTimer)
+        this.flushTimer = null
+      }
+      this.pendingEvents.clear()
+      this.dbPath = normalized.path
+      this.index = next
+      this.started = false
+      this.starting = false
+      try {
+        previousIndex.close()
+      } catch {
+        /* 已关闭 */
+      }
+      this.runBackground('startup after db path change', () => this.startup())
+      return { ok: true, dbPath: this.dbPath, started: true, unchanged: false }
     } catch (error) {
       return {
         ok: false,
@@ -1174,9 +1271,10 @@ function applyRemoteMark(exportName: string, methodName: string): void {
 applyRemoteMark('search', 'search')
 applyRemoteMark('status', 'status')
 applyRemoteMark('reindex', 'reindex')
+applyRemoteMark('setDbPath', 'setDbPath')
 
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: PluginConfig = {}): void {
   // Service 构造即完成 fiber-scope 注册（卸载时自动移除）；@Remote 方法经
   // Typert Gateway 暴露为客户端 ctx.remote.memorySearch.* 调用。
-  new MemorySearchRemoteService(ctx)
+  new MemorySearchRemoteService(ctx, config)
 }

@@ -15,9 +15,9 @@
 
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import { tokenize, buildFtsQuery } from './tokenizer.ts'
 import { boundIndexText } from './index-text.ts'
+import { resolveIndexDbPath } from './db-path.ts'
 import { composeHit, literalSearchTerms, parseSearchRole, typeMatchesRole, typesForRole } from './search.ts'
 import {
   DEFAULT_MAX_INDEX_BYTES,
@@ -38,8 +38,6 @@ import {
   type SearchResult,
   type SessionStateRow,
 } from './types.ts'
-
-const DEFAULT_DB_PATH = `${process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')}/storages/memory-search/index.db`
 
 const FTS_SCHEMA =
   "CREATE VIRTUAL TABLE ftsevents USING fts5(" +
@@ -111,6 +109,43 @@ export function isTransientSqliteError(error: unknown): boolean {
   )
 }
 
+/** Disk-full / permission / read-only: the file is not corrupt. Renaming it
+ * to `.bak` would discard a healthy index and can make a full disk worse. */
+export function isNonCorruptOpenError(error: unknown): boolean {
+  if (isTransientSqliteError(error)) return true
+  if (!(error instanceof Error)) return false
+  const code = String((error as { code?: unknown }).code ?? '').toUpperCase()
+  if (
+    code.includes('SQLITE_FULL') ||
+    code.includes('SQLITE_READONLY') ||
+    code.includes('SQLITE_AUTH') ||
+    code === 'ENOSPC' ||
+    code === 'EACCES' ||
+    code === 'EPERM' ||
+    code === 'EROFS'
+  ) {
+    return true
+  }
+  const message = error.message.toLowerCase()
+  return (
+    message.includes('database or disk is full') ||
+    message.includes('disk is full') ||
+    message.includes('no space left') ||
+    message.includes('permission denied') ||
+    message.includes('read-only') ||
+    message.includes('readonly') ||
+    message.includes('sqlite_full') ||
+    message.includes('sqlite_readonly')
+  )
+}
+
+/** Maps a wall-clock `time` column onto the same minute bucket the live
+ * allocator uses: epoch-adjacent minutes (CAST=0) share bucket 1 with the
+ * first real minute, because bucket 0 is reserved unused. Crowding checks
+ * and rowid assignment must use this expression together or UNIQUE collides. */
+const LEGACY_TIME_BUCKET_SQL =
+  `(CASE WHEN CAST(time/${TIME_BUCKET_MS} AS INTEGER)>0 THEN CAST(time/${TIME_BUCKET_MS} AS INTEGER) ELSE 1 END)`
+
 /** One chronological FTS docid bucket per minute; dense docids keep posting
  * lists ordered by recency so `ORDER BY rowid DESC` streams top-k without a
  * sorter. Adjacent buckets are only used as overflow (see below). */
@@ -178,7 +213,7 @@ function applySqlitePragmas(db: SqliteDatabase): void {
 }
 
 function defaultDbPath(): string {
-  return DEFAULT_DB_PATH
+  return resolveIndexDbPath()
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +245,7 @@ function migrateLegacySchema(db: SqliteDatabase): boolean {
   db.exec('DROP TABLE IF EXISTS ftsevents_v3')
   createV3Tables(db, '_v3')
   const crowded = db.prepare(
-    `SELECT MAX(c) AS n FROM (SELECT COUNT(*) AS c FROM ftsevents GROUP BY CAST(time/${TIME_BUCKET_MS} AS INTEGER))`,
+    `SELECT MAX(c) AS n FROM (SELECT COUNT(*) AS c FROM ftsevents GROUP BY ${LEGACY_TIME_BUCKET_SQL})`,
   ).get()
   if (Number(crowded?.n ?? 0) > TIME_ROWID_SCALE) {
     // Chronological rowids cannot represent >65k events sharing one minute
@@ -231,8 +266,8 @@ function migrateLegacySchema(db: SqliteDatabase): boolean {
   db.exec(
     'INSERT INTO rowid_map_v3(old_rowid,new_rowid) ' +
       'SELECT rowid,' +
-      `(CASE WHEN CAST(time/${TIME_BUCKET_MS} AS INTEGER)>0 THEN CAST(time/${TIME_BUCKET_MS} AS INTEGER) ELSE 1 END)*${TIME_ROWID_SCALE}+` +
-      `(ROW_NUMBER() OVER (PARTITION BY CAST(time/${TIME_BUCKET_MS} AS INTEGER) ` +
+      `${LEGACY_TIME_BUCKET_SQL}*${TIME_ROWID_SCALE}+` +
+      `(ROW_NUMBER() OVER (PARTITION BY ${LEGACY_TIME_BUCKET_SQL} ` +
       'ORDER BY CAST(time AS INTEGER),CAST(seq AS INTEGER),session_id,rowid)-1) FROM ftsevents',
   )
   db.exec(
@@ -502,12 +537,12 @@ function createSqliteIndex(
       warn(`[memory-search] ${error.message}；未修改数据库，暂时降级为内存索引`)
       return createMemoryIndex(warn, maxIndexBytes)
     }
-    if (isTransientSqliteError(error)) {
-      // Another process holding the database is healthy behavior, not
-      // corruption: never rename the files. Degrade to memory and let the
-      // next startup (or busy_timeout) absorb the contention.
+    if (isNonCorruptOpenError(error)) {
+      // Another process holding the database, a full disk, or a permission
+      // problem is not corruption: never rename the files. Degrade to memory
+      // and let the next startup retry the file index.
       warn(
-        `[memory-search] SQLite 打开遇到瞬时锁冲突（${error instanceof Error ? error.message : String(error)}）；未修改数据库文件，暂时降级为内存索引，下次启动自动重试`,
+        `[memory-search] SQLite 打开遇到瞬时锁冲突或环境限制（${error instanceof Error ? error.message : String(error)}）；未修改数据库文件，暂时降级为内存索引，下次启动自动重试`,
       )
       return createMemoryIndex(warn, maxIndexBytes)
     }
@@ -1316,7 +1351,12 @@ function createMemoryIndex(warn: (msg: string) => void, maxIndexBytes: number | 
         rebuildIds.filter((sessionId) => state.get(sessionId)?.dirty === 1),
       )
       for (const sessionId of rebuild) {
+        const existing = docs.get(sessionId)
+        if (existing !== undefined) {
+          for (const seq of existing.keys()) removeDoc(sessionId, seq)
+        }
         docs.delete(sessionId)
+        bytesBySession.delete(sessionId)
         state.set(sessionId, {
           sessionId,
           maxSeq: -1,

@@ -1,9 +1,10 @@
 /**
  * memory-search-plus — settings section (settings.section).
  *
- * Live index status (phase, sessions/messages, rebuild progress) and an
- * explicit reindex action. Status is polled while the page is mounted so
- * a finished rebuild shows up without navigating away.
+ * Live index status (phase, sessions/messages, rebuild progress), the
+ * index database path, and an explicit reindex action. Status is polled
+ * while the page is mounted so a finished rebuild shows up without
+ * navigating away.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -29,9 +30,25 @@ interface Notice {
 const STATUS_POLL_MS = 5_000
 const STATUS_POLL_INDEXING_MS = 1_000
 
+function rpcErrorMessage(payload: unknown, fallback: string): string | null {
+  const record = payload !== null && typeof payload === 'object'
+    ? payload as { ok?: unknown; error?: unknown; message?: unknown }
+    : null
+  if (record?.ok !== false) return null
+  const error = record.error
+  if (typeof error === 'string' && error.length > 0) return error
+  if (error !== null && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string') {
+    return (error as { message: string }).message
+  }
+  if (typeof record.message === 'string' && record.message.length > 0) return record.message
+  return fallback
+}
+
 export function SearchSettings({ t, remote }: SettingsProps) {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' })
   const [rebuilding, setRebuilding] = useState(false)
+  const [savingPath, setSavingPath] = useState(false)
+  const [pathDraft, setPathDraft] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
   const watchRebuild = useRef(false)
 
@@ -48,7 +65,10 @@ export function SearchSettings({ t, remote }: SettingsProps) {
   useEffect(() => { void refresh() }, [refresh])
 
   const indexing = phase.kind === 'status' && phase.status.phase === 'indexing'
-  const busy = rebuilding || indexing
+  const busy = rebuilding || indexing || savingPath
+  const livePath = phase.kind === 'status' ? phase.status.dbPath : null
+  const defaultPath = phase.kind === 'status' ? phase.status.defaultDbPath : null
+  const displayPath = pathDraft ?? livePath ?? ''
 
   useEffect(() => {
     let alive = true
@@ -94,18 +114,11 @@ export function SearchSettings({ t, remote }: SettingsProps) {
     setNotice(null)
     try {
       const payload = await callRemote(remote, 'reindex')
+      const message = rpcErrorMessage(payload, 'reindex failed')
+      if (message !== null) throw new Error(message)
       const record = payload !== null && typeof payload === 'object'
-        ? payload as { ok?: unknown; error?: unknown; message?: unknown; started?: unknown }
+        ? payload as { started?: unknown }
         : null
-      if (record?.ok === false) {
-        const error = record.error
-        const message = typeof error === 'string'
-          ? error
-          : error !== null && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
-            ? (error as { message: string }).message
-            : 'reindex failed'
-        throw new Error(message)
-      }
       watchRebuild.current = true
       setNotice({
         text: record?.started === false ? t('settings.reindexRunning') : t('settings.reindexStarted'),
@@ -116,6 +129,43 @@ export function SearchSettings({ t, remote }: SettingsProps) {
       watchRebuild.current = false
       setRebuilding(false)
       setNotice({ text: t('settings.rebuildFailed'), failed: true })
+    }
+  }
+
+  const savePath = async (nextPath: string): Promise<void> => {
+    if (busy) return
+    const trimmed = nextPath.trim()
+    if (trimmed.length === 0) {
+      setNotice({ text: t('settings.dbPathFailed'), failed: true })
+      return
+    }
+    setSavingPath(true)
+    setNotice(null)
+    try {
+      const payload = await callRemote(remote, 'setDbPath', { path: trimmed })
+      const message = rpcErrorMessage(payload, t('settings.dbPathFailed'))
+      if (message !== null) throw new Error(message)
+      const record = payload !== null && typeof payload === 'object'
+        ? payload as { started?: unknown; unchanged?: unknown; dbPath?: unknown }
+        : null
+      setPathDraft(null)
+      if (record?.unchanged === true) {
+        setNotice({ text: t('settings.dbPathUnchanged'), failed: false })
+      } else {
+        if (record?.started !== false) {
+          watchRebuild.current = true
+          setRebuilding(true)
+        }
+        setNotice({ text: t('settings.dbPathSaved'), failed: false })
+      }
+      await refresh(true)
+    } catch (error) {
+      setNotice({
+        text: error instanceof Error && error.message.length > 0 ? error.message : t('settings.dbPathFailed'),
+        failed: true,
+      })
+    } finally {
+      setSavingPath(false)
     }
   }
 
@@ -160,6 +210,7 @@ export function SearchSettings({ t, remote }: SettingsProps) {
     && phase.status.rebuildTotal > 0
     ? Math.min(100, Math.round(100 * (phase.status.rebuildCurrent ?? 0) / phase.status.rebuildTotal))
     : null
+  const canResetDefault = defaultPath !== null && displayPath.trim() !== defaultPath
 
   return (
     <div className="msp-settings">
@@ -169,7 +220,7 @@ export function SearchSettings({ t, remote }: SettingsProps) {
           {statusLine()}
         </span>
         <button type="button" className="msp-settings-action" disabled={busy} onClick={() => { void rebuild() }}>
-          {busy ? t('settings.rebuilding') : t('settings.rebuild')}
+          {busy && !savingPath ? t('settings.rebuilding') : t('settings.rebuild')}
         </button>
       </div>
       {storageLine() !== null ? <p className="msp-settings-notice">{storageLine()}</p> : null}
@@ -178,6 +229,50 @@ export function SearchSettings({ t, remote }: SettingsProps) {
           <span style={{ width: `${progress}%` }} />
         </div>
       ) : null}
+      <div className="msp-settings-path">
+        <span className="msp-settings-path-label">{t('settings.dbPath')}</span>
+        <p className="msp-settings-hint">{t('settings.dbPathHint')}</p>
+        <div className="msp-settings-path-row">
+          <input
+            type="text"
+            className="msp-settings-path-input"
+            value={displayPath}
+            placeholder={t('settings.dbPathPlaceholder')}
+            spellCheck={false}
+            autoComplete="off"
+            disabled={busy}
+            onChange={(event) => { setPathDraft(event.target.value) }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                void savePath(displayPath)
+              }
+            }}
+          />
+        </div>
+        <div className="msp-settings-path-actions">
+          <button
+            type="button"
+            className="msp-settings-action"
+            disabled={busy || displayPath.trim().length === 0}
+            onClick={() => { void savePath(displayPath) }}
+          >
+            {savingPath ? t('settings.dbPathSaving') : t('settings.dbPathSave')}
+          </button>
+          <button
+            type="button"
+            className="msp-settings-action"
+            disabled={busy || !canResetDefault}
+            onClick={() => {
+              if (defaultPath === null) return
+              setPathDraft(defaultPath)
+              void savePath(defaultPath)
+            }}
+          >
+            {t('settings.dbPathDefault')}
+          </button>
+        </div>
+      </div>
       {notice !== null ? (
         <p className={`msp-settings-notice${notice.failed ? ' msp-settings-notice-failed' : ''}`}>{notice.text}</p>
       ) : null}

@@ -15,7 +15,7 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 - **ChatGPT/VSCode 风格 UI。** 宽侧栏中的“查找聊天记录”按钮打开悬浮结果面板，可按角色筛选（全部 / 用户 / Agent / 工具）。可用按钮或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 快捷键打开。
 - **增量索引。** 新事件实时追加；压缩检查点只重建对应会话；会话删除同步移除；设置页显示重建进度。启动与每 5 分钟后台对账保证一致性。分支/fork 会话会索引；真正的子代理会话（`origin=subagent`）不索引。
 - **紧凑且有界。** schema v3 使用 contentless FTS（不在 FTS 内重复保存正文）、`detail=none` 和独立文档表。用户/Agent 消息最多索引 8 Ki 字符，工具输出最多 4 Ki 字符并保留头尾；结果会标记“索引预览”。
-- **完全本地运行。** 索引位于 `${DSH_HOME}/storages/memory-search/index.db`（WAL 模式），默认逻辑预算 1 GiB。超过预算只淘汰最旧索引条目，不删除会话；设置页显示磁盘占用、覆盖起点和淘汰数量。插件不做网络请求或遥测。
+- **完全本地运行。** 默认索引位于 `${DSH_HOME}/storages/memory-search/index.db`（WAL 模式），也可在设置页指定存放路径，或用环境变量 `DSH_MEMORY_SEARCH_DB`。默认逻辑预算 1 GiB。超过预算只淘汰最旧索引条目，不删除会话；设置页显示磁盘占用、覆盖起点和淘汰数量。插件不做网络请求或遥测。
 
 ## 性能指标（目标）
 
@@ -32,6 +32,8 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 - 默认上限：1 GiB。
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=<MiB>`：调整上限（64–16384 MiB）。
 - `DSH_MEMORY_SEARCH_MAX_INDEX_MB=0`：显式选择无限索引。
+- 设置页可指定索引数据库路径（目录或 `.db` 文件）。选择会写入 `${DSH_HOME}/storages/memory-search/location.json`，即使数据库文件被搬走也能找到。
+- `DSH_MEMORY_SEARCH_DB=<绝对路径>`：无 UI 覆盖时使用该路径。
 
 索引是派生缓存；容量淘汰不会修改 DSH 会话文件。手动重建会重新读取事实源，并再次按照当前容量预算收敛。
 
@@ -83,7 +85,7 @@ pnpm run check   # typecheck + build（tsdown）+ pack 预检
 
 ## 隐私
 
-一切都在本地：会话事件从本地 DSH 存储读取、写入有界 SQLite 派生索引；插件不发起网络调用、无分析、无遥测、不使用外部 CDN 资源。SQLite 与 FTS 删除采用安全清理模式，损坏索引备份最多保留最近一代。
+一切都在本地：会话事件从本地 DSH 存储读取、写入有界 SQLite 派生索引（默认在 `DSH_HOME` 下，也可在设置页或 `DSH_MEMORY_SEARCH_DB` 指定路径）；插件不发起网络调用、无分析、无遥测、不使用外部 CDN 资源。SQLite 与 FTS 删除采用安全清理模式，损坏索引备份最多保留最近一代。
 
 ## 状态
 
