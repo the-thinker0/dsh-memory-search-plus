@@ -4,7 +4,7 @@ English | [简体中文](README.zh.md)
 
 Memory Search Plus is an independent [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web plugin that adds **local, cross-session, full-text search over all of your conversations**. It builds a SQLite FTS5 index (with Chinese word segmentation) in the background, then lets you search everything you have ever discussed — with a ChatGPT/VSCode-style results panel and precise jump-to-message targeting with highlight.
 
-![Search results panel](assets/screenshot-results.png)
+This repository is tagged with the [`dsh-plugin`](https://github.com/topics/dsh-plugin) topic for discoverability.
 
 ## What it does
 
@@ -12,8 +12,8 @@ Memory Search Plus is an independent [DeepSeek Harness](https://github.com/deeps
 - **Full-text index, not a filter.** Built on SQLite FTS5 with a custom tokenizer pipeline (Intl.Segmenter for Chinese/English words, CJK bigrams and single characters, English case normalization), so Chinese substrings, English phrases, mixed-language queries and multi-keyword AND queries all work.
 - **Two-stage search for exact highlighting.** Stage 1 reads a bounded FTS candidate window; stage 2 verifies candidates with literal matching, sorts the recalled hits by time, and computes exact `spans` for snippet highlighting. `SearchHit.spans` are `[start, end)` character offsets **into the full message text** (the snippet is only a windowed excerpt), so the client can render precise highlights at any width. False positives from the FTS tokenizer never reach the UI.
 - **Precise message targeting.** Results are grouped by session and time-descending; clicking a hit loads older history as needed, scrolls to the exact message and highlights it.
-- **ChatGPT/VSCode-style UI.** A "find in conversations" pill in the wide sidebar opens a floating results panel with type filters (All / Chat / Tools), a left-side result list and a right-side preview. Open it with the pill or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>.
-- **Incremental indexing.** New events are appended to the index as they arrive; compaction checkpoints rebuild only their session; removed sessions are deleted. A startup and every-5-minute background reconcile keeps the index consistent.
+- **ChatGPT/VSCode-style UI.** A "find in conversations" pill in the wide sidebar opens a floating results panel with role filters (All / User / Agent / Tool). Open it with the pill or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>.
+- **Incremental indexing.** New events are appended to the index as they arrive; compaction checkpoints rebuild only their session; removed sessions are deleted. Settings shows rebuild progress. A startup and every-5-minute background reconcile keeps the index consistent. Branch/fork conversations are indexed; true subagent sessions (`origin=subagent`) are not.
 - **Runs fully locally.** The index lives in `${DSH_HOME}/storages/memory-search/index.db` (WAL). The plugin performs no network requests and collects no telemetry.
 
 ## Performance targets
@@ -30,18 +30,17 @@ Measured numbers from the bundled benchmark (`scripts/bench.mjs`) are recorded i
 
 Requirements: DeepSeek Harness `0.1.1-rc.2` or later and its supported Node.js version (`^22.19 || >=24`).
 
-Install the plugin into the Web profile, then restart Web:
+Install the plugin into the Web profile, then restart Web (or your existing `dsh-tunnel` / gateway process, so the Host half reloads):
 
 ```sh
-dsh plugin --profile web add dsh-memory-search-plus
+dsh plugin --profile web add github:the-thinker0/dsh-memory-search-plus
 dsh web
 ```
 
-**Local development install** (from this checkout; the path must be adjusted to your machine):
+**Local development install** from a clone of this repository:
 
 ```sh
-dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
-dsh web
+dsh plugin --profile web add ./
 ```
 
 The repository commits the required `lib/` artifacts, so these installs do not ask pnpm to run a package build script.

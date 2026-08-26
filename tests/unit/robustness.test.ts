@@ -198,4 +198,24 @@ describe.skipIf(skip)('robustness and drift guards', () => {
     expect(requires(null)).toBe(false)
     expect(requires('malformed')).toBe(false)
   })
+
+  it('fork 会话带 parentSession 不是子代理；只认 origin=subagent', () => {
+    const isSubagent = types.mod!.isSubagentSession as (session: unknown) => boolean
+    expect(isSubagent({
+      header: { id: 'ses-fork', parentSession: 'ses-parent', origin: { kind: 'default' } },
+    })).toBe(false)
+    expect(isSubagent({
+      header: { id: 'ses-fork', parentSession: 'ses-parent', origin: 'default' },
+    })).toBe(false)
+    expect(isSubagent({
+      header: { id: 'ses-child', parentSession: 'ses-parent', origin: { kind: 'subagent' } },
+    })).toBe(true)
+    expect(isSubagent({
+      id: 'ses-child',
+      origin: 'subagent',
+      parentSession: 'ses-parent',
+    })).toBe(true)
+    expect(isSubagent(null)).toBe(false)
+    expect(isSubagent({ header: { id: 'ses-root', parentSession: null, origin: { kind: 'default' } } })).toBe(false)
+  })
 })

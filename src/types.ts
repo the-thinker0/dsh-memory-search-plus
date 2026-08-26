@@ -182,6 +182,23 @@ export function requiresSurfaceRebuild(event: unknown): boolean {
   return isCompactionCheckpoint(event) || (event as SessionEvent).type === 'compaction/prune'
 }
 
+/** True subagent sessions (`origin === 'subagent'`). Forked user chats also
+ * carry `parentSession` and must still be indexed — that field is not a
+ * subagent discriminator. */
+export function isSubagentOrigin(origin: unknown): boolean {
+  if (origin === 'subagent') return true
+  if (origin !== null && typeof origin === 'object' && (origin as { kind?: unknown }).kind === 'subagent') {
+    return true
+  }
+  return false
+}
+
+export function isSubagentSession(session: unknown): boolean {
+  if (session === null || typeof session !== 'object') return false
+  const rec = session as { origin?: unknown; header?: { origin?: unknown } }
+  return isSubagentOrigin(rec.origin) || isSubagentOrigin(rec.header?.origin)
+}
+
 export const MAX_TEXT = 4000
 /** Bound hostile/accidental paste-sized queries before Intl.Segmenter/FTS. */
 export const MAX_QUERY_CHARS = 1024
@@ -191,9 +208,11 @@ export const MAX_INDEX_TEXT_CHARS = 16_384
 /** FTS tokenize input cap. CJK singles + bigrams are O(n) unique tokens. */
 export const MAX_FTS_SOURCE_CHARS = 8_192
 export const SNIPPET_RADIUS = 120
-export const RECALL_LIMIT = 300
-export const DEFAULT_SEARCH_LIMIT = 100
+/** FTS candidate cap. Must be ≥ MAX_SEARCH_LIMIT so older time-sorted hits
+ * are not dropped by bm25's top-N before we sort by time. */
+export const RECALL_LIMIT = 10_000
+export const DEFAULT_SEARCH_LIMIT = 10_000
 export const SCHEMA_VERSION = 2
 export const DEFAULT_REINDEX_CONCURRENCY = 8
 export const MAX_REINDEX_CONCURRENCY = 16
-export const MAX_SEARCH_LIMIT = 200
+export const MAX_SEARCH_LIMIT = 10_000

@@ -31,6 +31,7 @@ import {
   setToast,
   subscribeOverlay,
 } from './store.tsx'
+import { MAX_SEARCH_LIMIT } from '../types.ts'
 
 type RoleFilter = 'all' | 'user' | 'assistant' | 'tool'
 
@@ -66,7 +67,7 @@ interface HitGroup {
 const DEBOUNCE_MS = 300
 const STATUS_POLL_MS = 5_000
 const TOAST_MS = 4_000
-const SEARCH_LIMIT = 60
+const SEARCH_LIMIT = MAX_SEARCH_LIMIT
 const MAX_QUERY_CHARS = 1024
 
 export type HitRole = 'user' | 'assistant' | 'tool' | 'other'
@@ -201,7 +202,10 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
   const overlay = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot)
   const [query, setQuery] = useState('')
   const [state, setState] = useState<SearchState>({ kind: 'idle' })
-  const [status, setStatus] = useState<IndexStatus>({ phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null })
+  const [status, setStatus] = useState<IndexStatus>({
+    phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
+    rebuildCurrent: null, rebuildTotal: null,
+  })
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('user')
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -278,7 +282,10 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
         const next = normalizeStatus(payload)
         setStatus(next)
       } catch {
-        if (alive) setStatus({ phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null })
+        if (alive) setStatus({
+          phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null,
+          rebuildCurrent: null, rebuildTotal: null,
+        })
       } finally {
         inFlight = false
       }

@@ -275,6 +275,16 @@ export const STYLES = `
 }
 .msp-settings-action:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary, #4c8dff); }
 .msp-settings-action:disabled { opacity: 0.5; cursor: default; }
+.msp-settings-progress {
+  height: 4px; border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.12));
+  overflow: hidden;
+}
+.msp-settings-progress > span {
+  display: block; height: 100%;
+  background: var(--dsw-alias-brand-primary, #4c8dff);
+  transition: width 0.2s ease-out;
+}
 .msp-settings-notice { margin: 0; font-size: 12px; color: var(--dsw-alias-state-success-primary, #46a758); }
 .msp-settings-notice-failed { color: var(--dsw-alias-state-error-primary, #e5484d); }
 `

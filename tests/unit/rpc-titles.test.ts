@@ -16,10 +16,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const mod = await loadModule(join(here, '..', '..', 'src', 'index.ts'));
 
 describe.skipIf(notLoaded(mod))('RPC 层标题升级 (src/index.ts)', () => {
-  it('导出 applyTitleObservations / upgradeTitlesWith / applyParentTitles', () => {
+  it('导出 applyTitleObservations / upgradeTitlesWith / applyParentTitles / partitionListedSessions', () => {
     expect(hasExport(mod, 'applyTitleObservations')).toBe(true);
     expect(hasExport(mod, 'upgradeTitlesWith')).toBe(true);
     expect(hasExport(mod, 'applyParentTitles')).toBe(true);
+    expect(hasExport(mod, 'partitionListedSessions')).toBe(true);
   });
 
   const makeHit = (sessionId: string, fallback: string) => ({
@@ -81,5 +82,16 @@ describe.skipIf(notLoaded(mod))('RPC 层标题升级 (src/index.ts)', () => {
     const titleBySession = new Map([['ses-parent00', '主会话标题']]);
     (mod.mod as any).applyParentTitles(hits, parentBySession, titleBySession);
     expect(hits[0].sessionTitle).toBe('子代理自己的标题');
+  });
+
+  it('partitionListedSessions 索引 fork，跳过 origin=subagent', () => {
+    const partitioned = (mod.mod as any).partitionListedSessions([
+      { header: { id: 'ses-root', parentSession: null, origin: { kind: 'default' } } },
+      { header: { id: 'ses-fork', parentSession: 'ses-root', origin: { kind: 'default' } } },
+      { header: { id: 'ses-agent', parentSession: 'ses-root', origin: { kind: 'subagent' } } },
+    ]);
+    expect(partitioned.indexableIds).toEqual(['ses-root', 'ses-fork']);
+    expect(partitioned.subagentIds).toEqual(['ses-agent']);
+    expect(partitioned.listed).toBe(3);
   });
 });

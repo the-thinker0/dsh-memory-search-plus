@@ -204,6 +204,24 @@ describe.skipIf(skip)('search 集成 (indexer.search)', () => {
     expect(r.truncated).toBe(true);
   });
 
+  it('默认搜索不在 60 条截断，更早的命中仍返回', async () => {
+    const extra = Array.from({ length: 80 }, (_, i) => ({
+      sessionId: 'ses-old-batch',
+      seq: i,
+      type: 'user/message',
+      time: 1_600_000_000_000 + i,
+      surface: 'current',
+      text: `独有锚点词 zebraquark ${i}`,
+      anchorKey: `old-${i}`,
+    }));
+    const idx = await makeIndex(extra);
+    const r = await idx.search('zebraquark');
+    expect(r.ok).toBe(true);
+    expect(r.hits).toHaveLength(80);
+    expect(r.truncated).toBe(false);
+    expect(r.hits.some((h: { seq: number }) => h.seq === 0)).toBe(true);
+  });
+
   it('命中字段完整：text≤4000、snippet 含匹配、sessionTitle 非空、matchCount≥1', async () => {
     const idx = await makeIndex();
     const r = await idx.search('聊天记录');

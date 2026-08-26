@@ -1,13 +1,12 @@
 /**
  * memory-search-plus — settings section (settings.section).
  *
- * Shows the live index status (phase, sessions/messages indexed) and offers
- * an explicit reindex action. Both read the same `memory-search/*` RPC
- * methods the panel uses; state is request-local and refreshed on page
- * entry plus a manual refresh button.
+ * Live index status (phase, sessions/messages, rebuild progress) and an
+ * explicit reindex action. Status is polled while the page is mounted so
+ * a finished rebuild shows up without navigating away.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { callRemote, normalizeStatus, type IndexStatus, type RemoteMemorySearch } from './rpc.tsx'
 
 interface SettingsProps {
@@ -27,13 +26,17 @@ interface Notice {
   readonly failed: boolean
 }
 
+const STATUS_POLL_MS = 5_000
+const STATUS_POLL_INDEXING_MS = 1_000
+
 export function SearchSettings({ t, remote }: SettingsProps) {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' })
   const [rebuilding, setRebuilding] = useState(false)
   const [notice, setNotice] = useState<Notice | null>(null)
+  const watchRebuild = useRef(false)
 
-  const refresh = useCallback(async () => {
-    setPhase({ kind: 'loading' })
+  const refresh = useCallback(async (silent = false) => {
+    if (!silent) setPhase({ kind: 'loading' })
     try {
       const payload = await callRemote(remote, 'status')
       setPhase({ kind: 'status', status: normalizeStatus(payload) })
@@ -44,7 +47,49 @@ export function SearchSettings({ t, remote }: SettingsProps) {
 
   useEffect(() => { void refresh() }, [refresh])
 
+  const indexing = phase.kind === 'status' && phase.status.phase === 'indexing'
+  const busy = rebuilding || indexing
+
+  useEffect(() => {
+    let alive = true
+    let inFlight = false
+    const tick = async (): Promise<void> => {
+      if (!alive || inFlight) return
+      inFlight = true
+      try {
+        const payload = await callRemote(remote, 'status')
+        if (!alive) return
+        setPhase({ kind: 'status', status: normalizeStatus(payload) })
+      } catch {
+        /* keep last good status; the next tick retries */
+      } finally {
+        inFlight = false
+      }
+    }
+    const ms = busy ? STATUS_POLL_INDEXING_MS : STATUS_POLL_MS
+    const timer = window.setInterval(() => { void tick() }, ms)
+    if (busy) void tick()
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [remote, busy])
+
+  useEffect(() => {
+    if (!watchRebuild.current) return
+    if (phase.kind !== 'status') return
+    if (phase.status.phase === 'indexing') return
+    watchRebuild.current = false
+    setRebuilding(false)
+    if (phase.status.phase === 'ready' || phase.status.phase === 'degraded') {
+      setNotice({ text: t('settings.reindexDone'), failed: false })
+    } else if (phase.status.phase === 'error') {
+      setNotice({ text: t('settings.rebuildFailed'), failed: true })
+    }
+  }, [phase, t])
+
   const rebuild = async (): Promise<void> => {
+    if (busy) return
     setRebuilding(true)
     setNotice(null)
     try {
@@ -61,19 +106,16 @@ export function SearchSettings({ t, remote }: SettingsProps) {
             : 'reindex failed'
         throw new Error(message)
       }
-      // Contract: { ok: true, started } — started=false means already running;
-      // started=true only launches the background rebuild, so the notice says
-      // so (completion is judged by status().building===false via refresh /
-      // panel polling — never by this one-shot acknowledgement).
+      watchRebuild.current = true
       setNotice({
         text: record?.started === false ? t('settings.reindexRunning') : t('settings.reindexStarted'),
         failed: false,
       })
-      await refresh()
+      await refresh(true)
     } catch {
-      setNotice({ text: t('settings.rebuildFailed'), failed: true })
-    } finally {
+      watchRebuild.current = false
       setRebuilding(false)
+      setNotice({ text: t('settings.rebuildFailed'), failed: true })
     }
   }
 
@@ -82,7 +124,17 @@ export function SearchSettings({ t, remote }: SettingsProps) {
     if (phase.kind === 'error') return `${t('settings.statusFailed')}: ${phase.message}`
     const status = phase.status
     if (status.phase === 'error') return `${t('settings.statusFailed')}${status.message !== null ? `: ${status.message}` : ''}`
-    if (status.phase === 'indexing') return t('panel.indexing')
+    if (status.phase === 'indexing') {
+      const current = status.rebuildCurrent
+      const total = status.rebuildTotal
+      const sessions = status.indexedSessions
+      const messages = status.indexedMessages
+      if (typeof current === 'number' && typeof total === 'number' && total > 0) {
+        return t('settings.statusRebuildingProgress', { current, total, messages: messages ?? 0 })
+      }
+      if (sessions !== null && messages !== null) return t('settings.statusRebuildingCounts', { sessions, messages })
+      return t('settings.rebuilding')
+    }
     if (status.phase === 'degraded') return t('panel.degraded')
     const sessions = status.indexedSessions
     const messages = status.indexedMessages
@@ -92,6 +144,11 @@ export function SearchSettings({ t, remote }: SettingsProps) {
   }
 
   const phaseClass = phase.kind === 'status' ? phase.status.phase : phase.kind
+  const progress = phase.kind === 'status'
+    && typeof phase.status.rebuildTotal === 'number'
+    && phase.status.rebuildTotal > 0
+    ? Math.min(100, Math.round(100 * (phase.status.rebuildCurrent ?? 0) / phase.status.rebuildTotal))
+    : null
 
   return (
     <div className="msp-settings">
@@ -100,10 +157,15 @@ export function SearchSettings({ t, remote }: SettingsProps) {
         <span className={`msp-settings-status msp-settings-status-${phaseClass}`}>
           {statusLine()}
         </span>
-        <button type="button" className="msp-settings-action" disabled={rebuilding} onClick={() => { void rebuild() }}>
-          {rebuilding ? t('settings.rebuilding') : t('settings.rebuild')}
+        <button type="button" className="msp-settings-action" disabled={busy} onClick={() => { void rebuild() }}>
+          {busy ? t('settings.rebuilding') : t('settings.rebuild')}
         </button>
       </div>
+      {progress !== null ? (
+        <div className="msp-settings-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+          <span style={{ width: `${progress}%` }} />
+        </div>
+      ) : null}
       {notice !== null ? (
         <p className={`msp-settings-notice${notice.failed ? ' msp-settings-notice-failed' : ''}`}>{notice.text}</p>
       ) : null}

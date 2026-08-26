@@ -63,9 +63,12 @@ const zh = {
   'settings.loading': '读取索引状态…',
   'settings.rebuild': '重建索引',
   'settings.rebuilding': '重建中…',
-  'settings.reindexStarted': '已开始重建（后台进行中，刷新后可看进度）',
+  'settings.reindexStarted': '正在重建索引…',
+  'settings.reindexDone': '索引重建完成',
   'settings.rebuildFailed': '索引重建失败',
   'settings.reindexRunning': '索引重建已在进行中',
+  'settings.statusRebuildingProgress': '重建中 {current}/{total} 个会话 · {messages} 条消息',
+  'settings.statusRebuildingCounts': '重建中… 已索引 {sessions} 个会话 · {messages} 条消息',
 } as const
 
 const en = {
@@ -104,9 +107,12 @@ const en = {
   'settings.loading': 'Reading index status…',
   'settings.rebuild': 'Rebuild index',
   'settings.rebuilding': 'Rebuilding…',
-  'settings.reindexStarted': 'Rebuild started (running in background; check progress after refresh)',
+  'settings.reindexStarted': 'Rebuilding index…',
+  'settings.reindexDone': 'Index rebuild complete',
   'settings.rebuildFailed': 'Index rebuild failed',
   'settings.reindexRunning': 'A rebuild is already running',
+  'settings.statusRebuildingProgress': 'Rebuilding {current}/{total} sessions · {messages} messages',
+  'settings.statusRebuildingCounts': 'Rebuilding… {sessions} sessions · {messages} messages indexed',
 } as const
 
 /**

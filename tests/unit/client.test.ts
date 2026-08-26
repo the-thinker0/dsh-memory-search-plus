@@ -169,6 +169,17 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
       expect(r.phase).toBe('ready');
       expect(r.indexedSessions).toBe(2);
       expect(r.indexedMessages).toBe(5);
+      expect(r.rebuildCurrent).toBeNull();
+      expect(r.rebuildTotal).toBeNull();
+    });
+    it('building 时带上 rebuildCurrent/rebuildTotal', () => {
+      const r = normalizeStatus({
+        ready: true, building: true, degraded: false,
+        indexedSessions: 10, indexedDocs: 40, rebuildCurrent: 10, rebuildTotal: 114,
+      });
+      expect(r.phase).toBe('indexing');
+      expect(r.rebuildCurrent).toBe(10);
+      expect(r.rebuildTotal).toBe(114);
     });
     it('ready=false 且非 degraded → indexing（“索引初始化中”）', () => {
       expect(normalizeStatus({ ready: false, building: false, degraded: false }).phase).toBe('indexing');

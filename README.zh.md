@@ -4,7 +4,7 @@
 
 Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的独立 Web 插件，为你的**全部会话**提供**本地跨会话全文搜索**：它在后台构建 SQLite FTS5 索引（含中文分词），让你可以一次搜索所有聊过的内容——ChatGPT/VSCode 风格的结果面板，点击即可精确定位到目标消息并高亮。
 
-![搜索结果面板](assets/screenshot-results.png)
+本仓库带有 [`dsh-plugin`](https://github.com/topics/dsh-plugin) GitHub topic，便于在生态里被发现。
 
 ## 功能
 
@@ -12,8 +12,8 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 - **全文索引，不是侧边栏过滤。** 基于 SQLite FTS5，自定义分词管线（Intl.Segmenter 中英分词 + CJK 二元组 + CJK 单字 + 英文大小写归一），中文子串、英文短语、中英混合、多关键词 AND 均可命中。
 - **二段式搜索保证精准高亮。** 阶段 1 从 FTS 读取有界候选窗；阶段 2 对候选做字面匹配校验、按时间排序并计算精确 `spans` 用于高亮。`SearchHit.spans` 是**相对完整消息文本**的 `[start, end)` 字符偏移（snippet 只是窗口化摘录），客户端可据此在任意宽度下渲染精确高亮。分词器带来的假阳性不会进入 UI。
 - **消息级精确定位。** 结果按会话分组、时间倒序；点击命中项会按需加载更早历史、滚动到目标消息并高亮。
-- **ChatGPT/VSCode 风格 UI。** 宽侧栏中的“查找聊天记录”按钮打开悬浮结果面板：类型筛选页签（全部 / 聊天 / 工具）、左侧结果列表、右侧预览。可用按钮或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 快捷键打开。
-- **增量索引。** 新事件实时追加；压缩检查点只重建对应会话；会话删除同步移除；启动与每 5 分钟后台对账保证一致性。
+- **ChatGPT/VSCode 风格 UI。** 宽侧栏中的“查找聊天记录”按钮打开悬浮结果面板，可按角色筛选（全部 / 用户 / Agent / 工具）。可用按钮或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 快捷键打开。
+- **增量索引。** 新事件实时追加；压缩检查点只重建对应会话；会话删除同步移除；设置页显示重建进度。启动与每 5 分钟后台对账保证一致性。分支/fork 会话会索引；真正的子代理会话（`origin=subagent`）不索引。
 - **完全本地运行。** 索引位于 `${DSH_HOME}/storages/memory-search/index.db`（WAL 模式）。插件不做任何网络请求，不采集遥测数据。
 
 ## 性能指标（目标）
@@ -30,18 +30,17 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 
 要求：DeepSeek Harness `0.1.1-rc.2` 或更新，以及其支持的 Node.js 版本（`^22.19 || >=24`）。
 
-将插件安装到 Web profile 后重启：
+将插件安装到 Web profile 后重启 Web（或重启已有的 `dsh-tunnel` / 网关进程，以便 Host 半边重新加载）：
 
 ```sh
-dsh plugin --profile web add dsh-memory-search-plus
+dsh plugin --profile web add github:the-thinker0/dsh-memory-search-plus
 dsh web
 ```
 
-**本地开发安装**（本仓库，路径需按你的机器调整）：
+**本地开发安装**（在本仓库目录下）：
 
 ```sh
-dsh plugin --profile web add file:/home/yinshuheng/code/dsh-memory-search-plus
-dsh web
+dsh plugin --profile web add ./
 ```
 
 仓库提交了必需的 `lib/` 构建产物，因此以上安装均无需 pnpm 构建脚本。

@@ -48,6 +48,10 @@ export interface IndexStatus {
   readonly message: string | null
   readonly indexedSessions: number | null
   readonly indexedMessages: number | null
+  /** Sessions finished in the current full rebuild; null when idle. */
+  readonly rebuildCurrent: number | null
+  /** Sessions queued for the current full rebuild; null when idle. */
+  readonly rebuildTotal: number | null
 }
 
 /**
@@ -191,12 +195,15 @@ export function normalizeSearch(payload: unknown): SearchResult {
  * legacy `indexedMessages`/`messages` spellings as tertiary).
  */
 export function normalizeStatus(payload: unknown): IndexStatus {
-  if (payload === null || typeof payload !== 'object') return { phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null }
+  if (payload === null || typeof payload !== 'object') {
+    return { phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null, rebuildCurrent: null, rebuildTotal: null }
+  }
   const record = payload as {
     ok?: unknown; phase?: unknown; status?: unknown; message?: unknown; error?: unknown;
     ready?: unknown; building?: unknown; degraded?: unknown;
     sessions?: unknown; messages?: unknown;
     indexedSessions?: unknown; indexedMessages?: unknown; indexedDocs?: unknown;
+    rebuildCurrent?: unknown; rebuildTotal?: unknown;
   }
   if (record.ok === false) {
     const failure = errorOf(record)
@@ -205,6 +212,8 @@ export function normalizeStatus(payload: unknown): IndexStatus {
       message: failure.message,
       indexedSessions: null,
       indexedMessages: null,
+      rebuildCurrent: null,
+      rebuildTotal: null,
     }
   }
   // Contract-first boolean mapping; alternate shape only when the contract
@@ -242,5 +251,7 @@ export function normalizeStatus(payload: unknown): IndexStatus {
     message: typeof record.error === 'string' ? record.error : typeof record.message === 'string' ? record.message : null,
     indexedSessions: sessions,
     indexedMessages: messages,
+    rebuildCurrent: typeof record.rebuildCurrent === 'number' ? record.rebuildCurrent : null,
+    rebuildTotal: typeof record.rebuildTotal === 'number' ? record.rebuildTotal : null,
   }
 }

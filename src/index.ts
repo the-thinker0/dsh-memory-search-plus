@@ -39,6 +39,7 @@ import {
   MAX_QUERY_CHARS,
   MAX_SEARCH_LIMIT,
   requiresSurfaceRebuild,
+  isSubagentSession,
   type IndexRecord,
   type SearchHit,
   type SearchIndex,
@@ -155,6 +156,36 @@ function parentSessionOf(session: unknown): string | undefined {
   return undefined
 }
 
+type SessionListRecord = {
+  id?: string
+  origin?: unknown
+  header?: { id?: string; parentSession?: string; origin?: unknown }
+}
+
+function sessionListId(record: SessionListRecord): string | undefined {
+  const id = record.header?.id
+  return typeof id === 'string' && id.length > 0 ? id : undefined
+}
+
+/** Forked user chats have `parentSession` too. Only `origin === 'subagent'` is skipped. */
+export function partitionListedSessions(sessions: SessionListRecord[]): {
+  indexableIds: string[]
+  subagentIds: string[]
+  listed: number
+} {
+  const indexable: string[] = []
+  const skipped: string[] = []
+  const seen = new Set<string>()
+  for (const record of sessions) {
+    const id = sessionListId(record)
+    if (id === undefined || seen.has(id)) continue
+    seen.add(id)
+    if (isSubagentSession(record)) skipped.push(id)
+    else indexable.push(id)
+  }
+  return { indexableIds: indexable, subagentIds: skipped, listed: sessions.length }
+}
+
 function titleProbeHits(ids: Iterable<string>): SearchHit[] {
   const hits: SearchHit[] = []
   for (const id of ids) {
@@ -216,6 +247,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
   private rebuildingAll = false
   private reconciling = false
   private started = false
+  /** 全量重建进度（settings 轮询用）；空闲为 null。 */
+  private rebuildProgress: { current: number; total: number } | null = null
   /** 防止 constructor 与 30s 探针重叠进入 startup。 */
   private starting = false
   private readonly dirtySessions = new Set<string>()
@@ -229,6 +262,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
   /** 搜索热路径标题/父会话图缓存。listSessions 很贵，绝不能跟在每次 search 后面。 */
   private readonly titleBySession = new Map<string, string>()
   private readonly parentBySession = new Map<string, string>()
+  private readonly subagentSessions = new Set<string>()
   private sessionGraphAt = 0
   private sessionGraphInflight: Promise<void> | null = null
 
@@ -254,6 +288,11 @@ class MemorySearchRemoteService extends TypertRemoteService {
               (session !== null && typeof session === 'object' ? (session as { id?: string }).id : undefined) ??
               event.sessionId
             if (typeof sessionId !== 'string' || sessionId.length === 0) return
+            if (isSubagentSession(session)) {
+              this.subagentSessions.add(sessionId)
+              return
+            }
+            this.subagentSessions.delete(sessionId)
             this.onSessionEvent(sessionId, event)
           }),
         )
@@ -280,6 +319,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
               session !== null && typeof session === 'object' ? (session as { id?: string }).id : undefined
             if (typeof sessionId !== 'string') return
             this.disposedSessions.delete(sessionId)
+            if (isSubagentSession(session)) this.subagentSessions.add(sessionId)
+            else this.subagentSessions.delete(sessionId)
             const parent = parentSessionOf(session)
             if (parent !== undefined) this.parentBySession.set(sessionId, parent)
             else this.parentBySession.delete(sessionId)
@@ -594,6 +635,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
             failed++
           }
           completed++
+          this.rebuildProgress = { current: completed, total: ids.length }
           if (completed % 10 === 0) {
             console.log(`[memory-search] 构建进度: ${completed}/${ids.length} 个会话`)
           }
@@ -608,13 +650,17 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   /** @returns false 当 listSessions 失败或服务未就绪（startup 据此不把 started 钉死）。 */
-  private async rebuildAll(): Promise<boolean> {
-    if (this.building || this.rebuildingAll || this.closed) return false
+  private async rebuildAll(options?: { alreadyClaimed?: boolean }): Promise<boolean> {
+    if (this.building || this.closed) {
+      if (options?.alreadyClaimed === true) this.rebuildingAll = false
+      return false
+    }
+    if (this.rebuildingAll && options?.alreadyClaimed !== true) return false
     this.rebuildingAll = true
     try {
       const sessionQuery = this.queryService()
       if (sessionQuery === undefined) return false
-      let sessions: Array<{ id?: string; header?: { id?: string; parentSession?: string } }> = []
+      let sessions: SessionListRecord[] = []
       try {
         const result = await sessionQuery.listSessions()
         if (!Array.isArray(result)) throw new TypeError('listSessions returned a non-array payload')
@@ -624,15 +670,9 @@ class MemorySearchRemoteService extends TypertRemoteService {
         console.warn(`[memory-search] listSessions 失败: ${error instanceof Error ? error.message : String(error)}`)
         return false
       }
-      // 用户验收裁定：子代理会话（parentSession 非空）是 Agent 内部过程，
-      // 默认不索引——避免任务注入与团队消息污染「用户」搜索结果。
-      const ids = [...new Set(sessions
-        .filter((record) => {
-          const parent = record.header?.parentSession
-          return !(typeof parent === 'string' && parent.length > 0)
-        })
-        .map((record) => record.header?.id)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0))]
+      // 真子代理（origin=subagent）是 Agent 内部过程，不入用户搜索。
+      // 分支/fork 会话也带 parentSession，必须索引——不能拿 parent 当子代理判别。
+      const { indexableIds: ids, subagentIds } = partitionListedSessions(sessions)
       const sourceIds = new Set(ids)
       let consistent = true
       // Manual full reindex is authoritative too: remove sessions no longer
@@ -650,8 +690,9 @@ class MemorySearchRemoteService extends TypertRemoteService {
       }
       for (const id of ids) this.disposedSessions.delete(id)
       if (ids.length === 0) return consistent
+      this.rebuildProgress = { current: 0, total: ids.length }
       console.log(
-        `[memory-search] 开始全量索引: ${ids.length} 个会话，并发 ${reindexConcurrency()}` +
+        `[memory-search] 开始全量索引: ${ids.length} 个会话（来源 ${sessions.length}，子代理跳过 ${subagentIds.length}），并发 ${reindexConcurrency()}` +
           '（平台读取路径实测 109 会话/49,595 文档串行 288s，并行+断点续建后分钟级）',
       )
       const built = await this.buildSessions(ids)
@@ -662,6 +703,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
       )
       return built && consistent
     } finally {
+      this.rebuildProgress = null
       this.rebuildingAll = false
     }
   }
@@ -670,8 +712,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // 增量：session/event → debounce 批量 upsert；压缩/裁剪替换 → dirty=1 + 重建
   // -------------------------------------------------------------------------
   private onSessionEvent(sessionId: string, event: SessionEvent): void {
-    // 子代理会话排除（用户验收裁定）：Agent 内部过程不入索引。
-    if (this.parentBySession.has(sessionId)) return
+    // 真子代理不入索引。fork 会话虽有 parentSession，仍走增量写入。
+    if (this.subagentSessions.has(sessionId)) return
     // 表面替换事件：① 压缩检查点（user/message+source.plugin='compact'）；
     // ② tool-result 裁剪（compaction/prune + 随后的替换 tool/result）。
     // 两者都会把旧节点置为 shadowed，必须整会话重建刷新 surface 分类。
@@ -753,6 +795,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
     this.pendingEvents.delete(sessionId)
     this.titleBySession.delete(sessionId)
     this.parentBySession.delete(sessionId)
+    this.subagentSessions.delete(sessionId)
     try {
       this.index.removeSession(sessionId)
     } catch {
@@ -766,13 +809,15 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // 无意义。改为：子代理标题 = 「父会话标题 › 子标题/子 id 前 8 位」。
   // 搜索热路径禁止 listSessions：114 个会话全量列举可达十几秒，比 FTS 本身贵两个数量级。
   // -------------------------------------------------------------------------
-  private ingestSessionGraph(sessions: Array<{ header?: { id?: string; parentSession?: string } }>): void {
+  private ingestSessionGraph(sessions: SessionListRecord[]): void {
     for (const rec of sessions) {
       const id = rec?.header?.id
       if (typeof id !== 'string' || id.length === 0) continue
       const parent = rec?.header?.parentSession
       if (typeof parent === 'string' && parent.length > 0) this.parentBySession.set(id, parent)
       else this.parentBySession.delete(id)
+      if (isSubagentSession(rec)) this.subagentSessions.add(id)
+      else this.subagentSessions.delete(id)
     }
     this.sessionGraphAt = Date.now()
   }
@@ -798,7 +843,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
         }),
       ])
       if (Array.isArray(sessions)) {
-        this.ingestSessionGraph(sessions as Array<{ header?: { id?: string; parentSession?: string } }>)
+        this.ingestSessionGraph(sessions as SessionListRecord[])
       }
     } catch {
       /* 父图失败不致命 */
@@ -858,7 +903,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
       const sessionQuery = this.queryService()
       const persistence = this.persistenceService()
       if (sessionQuery === undefined || persistence === undefined || this.closed) return false
-      let source: Array<{ id?: string; header?: { id?: string; parentSession?: string } }> = []
+      let source: SessionListRecord[] = []
       try {
         const result = await sessionQuery.listSessions()
         if (!Array.isArray(result)) return false
@@ -867,21 +912,10 @@ class MemorySearchRemoteService extends TypertRemoteService {
       } catch {
         return false
       }
-      // 子代理会话排除（用户验收裁定）：parentSession 非空 = Agent 内部过程，不索引。
-      const subagentIds = new Set(
-        source
-          .filter((record) => {
-            const parent = record.header?.parentSession
-            return typeof parent === 'string' && parent.length > 0
-          })
-          .map((record) => record.header?.id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0),
-      )
-      const sourceIds = new Set(
-        source
-          .map((record) => record.header?.id)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0 && !subagentIds.has(id)),
-      )
+      // 真子代理排除；fork 会话（有 parent、origin 不是 subagent）保留。
+      const partitioned = partitionListedSessions(source)
+      const subagentIds = new Set(partitioned.subagentIds)
+      const sourceIds = new Set(partitioned.indexableIds)
       let complete = true
 
       // ③ 孤儿删除：DB 有而源列表无（含本轮被排除的子代理会话）
@@ -1047,6 +1081,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
         indexedDocs: status.indexedDocs,
         building: this.building || this.rebuildingAll || status.building,
         degraded: status.degraded,
+        rebuildCurrent: this.rebuildProgress?.current ?? null,
+        rebuildTotal: this.rebuildProgress?.total ?? null,
       }
     } catch (error) {
       return {
@@ -1068,7 +1104,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
           error: { code: 'E_NOT_READY', message: '会话查询服务不可用' },
         }
       }
-      this.runBackground('manual reindex', () => this.rebuildAll())
+      this.rebuildingAll = true
+      this.runBackground('manual reindex', () => this.rebuildAll({ alreadyClaimed: true }))
       return { ok: true, started: true }
     } catch (error) {
       return {

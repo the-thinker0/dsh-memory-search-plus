@@ -461,8 +461,8 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
       // L2：统一使用 buildFtsQuery（全 token 双引号包裹，≤32 token）
       const fts = buildFtsQuery(normalizedQuery)
       if (fts === '') return { ok: true, hits: [], truncated: false }
-      // 性能处方（architect §(b)）：不做 SQL 全量排序（1M 匹配集排序为瓶颈），
-      // 交由 FTS5 bm25 默认序 + LIMIT 300 提前截断；排序在 JS 侧对 ≤300 候选执行（下方 sortByRank）。
+      // 召回上限与搜索上限对齐：按时间取最近 RECALL_LIMIT 条，避免 bm25
+      // 小窗口把更早的命中挤掉。JS 侧再按 current → time → seq 精排。
       // Speaker filter belongs in recall: post-filtering mixed LIMIT hits
       // lets Agent paraphrases crowd out the user's own lines.
       const types = typesForRole(role)
@@ -481,7 +481,7 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
           params.push(...types)
         }
       }
-      sql += ' LIMIT ?'
+      sql += ' ORDER BY time DESC LIMIT ?'
       params.push(RECALL_LIMIT)
       rows = sqlite.prepare(sql).all(...params)
     } catch (error) {
