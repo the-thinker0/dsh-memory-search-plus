@@ -25,11 +25,13 @@ export const STYLES = `
 }
 .msp-pill-wide {
   flex: none;
-  width: calc(100% - 24px);
-  margin: 0 12px 10px;
+  width: auto;
+  align-self: stretch;
+  margin: 0 2px 8px;
   padding: 0 12px;
-  height: 36px;
-  font: 13px/18px sans-serif;
+  height: 38px;
+  font: 14px/22px sans-serif;
+  border-radius: 12px;
 }
 .msp-pill-wide:hover {
   border-color: var(--dsw-alias-brand-primary, #4c8dff);
@@ -73,7 +75,7 @@ export const STYLES = `
 }
 /* Plugin-owned portal container beside the workspace region (created and
    removed by the pill itself; never inside React's managed subtree). */
-.msp-pill-anchor { display: block; }
+.msp-pill-anchor { display: block; flex: none; align-self: stretch; }
 
 /* §4c 弱化层：主题无第三级标签色 → 用第二级 label 色 + opacity .65
    （placeholder/辅助文字/时间戳等最弱层次）；hover 恢复全亮。 */
@@ -94,9 +96,15 @@ export const STYLES = `
 .msp-pill-wide:hover .msp-pill-label,
 .msp-close-btn:hover { opacity: 1; }
 
-/* ---------- floating panel (shell.overlay) ---------- */
-.msp-overlay-root {
+/* ---------- floating panel (portaled to document.body) ---------- */
+.msp-overlay-layer {
   position: fixed;
+  inset: 0;
+  z-index: 10000;
+  pointer-events: none;
+}
+.msp-overlay-root {
+  position: absolute;
   top: clamp(48px, 12vh, 96px);
   left: 50%;
   transform: translateX(-50%);
@@ -113,7 +121,6 @@ export const STYLES = `
   color: var(--dsw-alias-label-primary, inherit);
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
   pointer-events: auto;
-  z-index: 1200;
 }
 @media (max-width: 900px) {
   .msp-overlay-root { left: 12px; right: 12px; width: auto; transform: none; }
@@ -213,10 +220,13 @@ export const STYLES = `
   color: var(--dsw-alias-label-secondary, inherit);
   overflow-wrap: anywhere;
 }
+/* 用户验收反馈：实底 brand 高亮在深色主题下呈"白花花方块"——改为半透明
+ * 品牌浸染 + 原文字色（label-primary），柔和且对比可读。 */
 .msp-mark {
   padding: 0 1px; margin: 0 -1px; border-radius: 3px;
-  background: var(--dsw-alias-brand-primary, #4c8dff);
-  color: #fff;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 32%, transparent);
+  color: var(--dsw-alias-label-primary, inherit);
+  outline: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 45%, transparent);
 }
 .msp-hit-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
 .msp-hit-time { font-size: 10px; color: var(--dsw-alias-label-secondary, inherit); white-space: nowrap; }
@@ -230,9 +240,12 @@ export const STYLES = `
 }
 /* CSS Custom Highlight for the in-conversation query match (jump.tsx):
    ranges live in the Highlight registry, no DOM nodes are touched. */
+/* CSS Custom Highlight for the in-conversation query match (jump.tsx):
+   ranges live in the Highlight registry, no DOM nodes are touched.
+   同 .msp-mark：半透明品牌浸染，深色主题下不再"白花花"。 */
 ::highlight(dsh-msp) {
-  background: var(--dsw-alias-brand-primary, #4c8dff);
-  color: var(--dsw-alias-bg-base, #ffffff);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 32%, transparent);
+  color: var(--dsw-alias-label-primary, inherit);
 }
 @media (prefers-reduced-motion: reduce) {
   [data-mhsp-target] { animation: none; outline: 2px solid var(--dsw-alias-brand-primary, #4c8dff); outline-offset: 4px; }

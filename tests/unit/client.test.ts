@@ -19,6 +19,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 const panelMod = await loadModule(join(here, '..', '..', 'src', 'client', 'panel.tsx'));
 const rpcMod = await loadModule(join(here, '..', '..', 'src', 'client', 'rpc.tsx'));
+const clientMod = await loadModule(join(here, '..', '..', 'src', 'client.tsx'));
 const missing = notLoaded(panelMod) || notLoaded(rpcMod);
 
 describe.skipIf(!missing)('client 纯函数模块缺失：违反 QA 测试契约', () => {
@@ -35,6 +36,7 @@ const snippetView = (h: any) => (panelMod.mod as any).snippetView(h);
 const normalizeSearch = (p: any) => (rpcMod.mod as any).normalizeSearch(p);
 const normalizeStatus = (p: any) => (rpcMod.mod as any).normalizeStatus(p);
 const callRemote = (r: any, m: string, a?: unknown) => (rpcMod.mod as any).callRemote(r, m, a);
+const unwrapRemotePayload = (p: any) => (rpcMod.mod as any).unwrapRemotePayload(p);
 
 describe.skipIf(missing)('client 纯函数 (src/client)', () => {
   describe('roleOf', () => {
@@ -206,5 +208,70 @@ describe.skipIf(missing)('client 纯函数 (src/client)', () => {
       };
       await expect(callRemote(remote, 'search', { query: 'x' })).rejects.toThrow('boom');
     });
+
+    it('解开 gateway 的 {ok:true, value} 信封，露出 Host 契约 payload', async () => {
+      const host = { ok: true, hits: [], truncated: false, partial: false };
+      const remote = {
+        search: async () => ({ ok: true, value: host }),
+        status: async () => ({ ok: true, value: { ok: true, ready: true, indexedSessions: 2, indexedDocs: 9, building: false, degraded: false } }),
+        reindex: async () => ({ ok: true, value: { ok: true, started: true } }),
+      };
+      expect(await callRemote(remote, 'search', { query: 'x' })).toEqual(host);
+      expect(await callRemote(remote, 'status')).toEqual({
+        ok: true, ready: true, indexedSessions: 2, indexedDocs: 9, building: false, degraded: false,
+      });
+      expect(await callRemote(remote, 'reindex')).toEqual({ ok: true, started: true });
+    });
+  });
+
+  describe('unwrapRemotePayload', () => {
+    it('Host 形状原样通过（无 value 字段）', () => {
+      const host = { ok: true, hits: [1], truncated: false };
+      expect(unwrapRemotePayload(host)).toBe(host);
+    });
+    it('gateway 失败信封不拆 value', () => {
+      const fail = { ok: false, error: { code: 'internal', message: 'x' }, value: { hidden: true } };
+      expect(unwrapRemotePayload(fail)).toBe(fail);
+    });
+  });
+});
+
+describe.skipIf(notLoaded(clientMod))('client apply：槽位 inject 不得读 ctx.remote.memorySearch', () => {
+  it('apply 经 ctx.get 拿到 face，槽位 inject 触发时不碰 ctx.remote.memorySearch', async () => {
+    const face = {
+      search: async () => ({ ok: true, hits: [] }),
+      status: async () => ({ ok: true, ready: true }),
+      reindex: async () => ({ ok: true, started: true }),
+    };
+    const injected: unknown[] = [];
+    const ctx = {
+      remote: {
+        $mount: async () => {},
+        get memorySearch() {
+          throw new Error('cannot get property "remote.memorySearch" without inject');
+        },
+      },
+      get(name: string) {
+        return name === 'remote.memorySearch' ? face : undefined;
+      },
+      effect: () => () => {},
+      locale: {
+        register: () => () => {},
+        bind: () => (key: string) => key,
+      },
+      sessions: { open: () => {}, binding: () => undefined },
+      slots: {
+        inject(_key: string, callback: () => unknown) {
+          callback();
+        },
+        register(spec: { inject?: () => Record<string, unknown> }) {
+          if (typeof spec.inject === 'function') injected.push(spec.inject());
+          return spec;
+        },
+      },
+    };
+    const apply = (clientMod.mod as { apply: (ctx: unknown) => Promise<void> }).apply;
+    await apply(ctx);
+    expect(injected.some((props) => props !== null && typeof props === 'object' && (props as { remote?: unknown }).remote === face)).toBe(true);
   });
 });

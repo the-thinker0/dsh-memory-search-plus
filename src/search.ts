@@ -49,6 +49,16 @@ function greedySpans(haystack: string, needle: string): Array<[number, number]> 
   return out
 }
 
+/** Display-oriented fallback terms. Unlike whitespace splitting, this treats
+ * punctuation as a separator, matching the tokenizer/FTS behavior for input
+ * such as `search, chat`. A CJK run stays intact so highlights remain useful
+ * phrases rather than a pile of overlapping single-character ranges. */
+function displayTerms(query: string): string[] {
+  return [...query.toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)]
+    .map((match) => match[0])
+    .filter((term) => term.length > 0)
+}
+
 /**
  * 计算 query 在 text 中的全部出现（契约 §5.2 步骤 3 / ADR-4）：
  *  - V-primary：先做整串（trim 后）连续子串定位（短语/单关键词，大小写不敏感、
@@ -63,12 +73,8 @@ export function computeSpans(text: string, query: string): Array<[number, number
   if (q.length === 0) return []
   const primary = greedySpans(lower, q.toLowerCase())
   if (primary.length > 0) return primary
-  const tokens = q
-    .toLowerCase()
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0)
-  if (tokens.length <= 1) return []
+  const tokens = displayTerms(q)
+  if (tokens.length === 0) return []
   const out: Array<[number, number]> = []
   for (const token of tokens) {
     for (const span of greedySpans(lower, token)) out.push(span)

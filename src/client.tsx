@@ -17,12 +17,11 @@
  * `window.__ModuleLoader__.load({ id, factory })`.
  */
 
-declare const module: { exports: Record<string, unknown> }
-declare const exports: Record<string, unknown>
-
 import { ensureStyles } from './styles.ts'
 import { SearchPill } from './client/pill.tsx'
 import { SearchPanel } from './client/panel.tsx'
+import { MEMORY_SEARCH_REMOTE } from './client/remote.ts'
+import type { RemoteMemorySearch } from './client/rpc.tsx'
 import { SearchSettings } from './client/settings.tsx'
 import { closeOverlay, getOverlaySnapshot, toggleOverlay } from './client/store.tsx'
 
@@ -46,8 +45,8 @@ const zh = {
   'panel.filter': '按角色筛选',
   'panel.close': '关闭',
   'role.all': '全部',
-  'role.user': '用户',
-  'role.assistant': '助手',
+  'role.user': '我',
+  'role.assistant': 'Agent',
   'role.tool': '工具',
   'role.other': '其他',
   'session.untitled': '未命名会话',
@@ -86,8 +85,8 @@ const en = {
   'panel.filter': 'Filter by role',
   'panel.close': 'Close',
   'role.all': 'All',
-  'role.user': 'User',
-  'role.assistant': 'Assistant',
+  'role.user': 'Me',
+  'role.assistant': 'Agent',
   'role.tool': 'Tool',
   'role.other': 'Other',
   'session.untitled': 'Untitled session',
@@ -109,14 +108,34 @@ const en = {
 } as const
 
 /**
- * Required Client services (ui-goal-style Remote injection): slot registry,
- * session face, locale, plus the Generated Remote namespace mount and this
- * plugin's own `memorySearch` Remote face (static RPC channel; the client
- * never touches the dynamic-plugin global host bridge).
+ * Required Client services. Do NOT inject `remote.memorySearch`: the loader
+ * would wait forever, because that nested service is created only by
+ * `ctx.remote.$mount(...)` inside apply(). Platform plugins like ui-goal can
+ * inject `remote.goals` because `dsh-api-remotes` mounts them first.
+ *
+ * After $mount, read the face with `ctx.get('remote.memorySearch')` (bypasses
+ * the inject gate) and close over it. Slot `inject()` callbacks run on the
+ * renderer fiber; `ctx.remote.memorySearch` there throws
+ * `cannot get property "remote.memorySearch" without inject`.
  */
-export const inject = ['slots', 'sessions', 'locale', 'remote', 'remote.memorySearch']
+export const inject = ['slots', 'sessions', 'locale', 'remote']
 
-export function apply(ctx: any): void {
+function mountedMemorySearch(ctx: { get?: (name: string) => unknown }): RemoteMemorySearch {
+  const face = ctx.get?.('remote.memorySearch') as RemoteMemorySearch | undefined
+  if (
+    face === undefined
+    || typeof face.search !== 'function'
+    || typeof face.status !== 'function'
+    || typeof face.reindex !== 'function'
+  ) {
+    throw new Error('memorySearch remote did not mount')
+  }
+  return face
+}
+
+export async function apply(ctx: any): Promise<void> {
+  await ctx.remote.$mount(MEMORY_SEARCH_REMOTE)
+  const memorySearch = mountedMemorySearch(ctx)
   ctx.effect(() => ensureStyles(), 'memory-search: styles')
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'memory-search: locale')
   const t = ctx.locale.bind(NS)
@@ -133,8 +152,8 @@ export function apply(ctx: any): void {
         closeOverlay()
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+      window.addEventListener('keydown', onKeyDown, true)
+      return () => window.removeEventListener('keydown', onKeyDown, true)
   }, 'memory-search: shortcuts')
 
   // Sidebar entrance pill (footer action; relocates under the workspace list).
@@ -154,7 +173,7 @@ export function apply(ctx: any): void {
     inject: () => ({
       openSession: (sessionId: string) => ctx.sessions.open(sessionId),
       bindingSession: (sessionId: string) => ctx.sessions.binding(sessionId)?.session,
-      remote: ctx.remote.memorySearch,
+      remote: memorySearch,
     }),
   }, SearchPanel))
 
@@ -165,9 +184,6 @@ export function apply(ctx: any): void {
     order: 80,
     label: () => t('settings.title'),
     locale: NS,
-    inject: () => ({ remote: ctx.remote.memorySearch }),
+    inject: () => ({ remote: memorySearch }),
   }, SearchSettings))
 }
-
-exports.apply = apply
-exports.inject = inject

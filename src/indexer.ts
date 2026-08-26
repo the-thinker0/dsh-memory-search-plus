@@ -21,13 +21,16 @@
  *    （持久水印 + 脏标记，SearchIndex 附加 API，非破坏性）。
  */
 
-import { mkdirSync, renameSync } from 'node:fs'
+import { mkdirSync, renameSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { tokenize, buildFtsQuery } from './tokenizer.ts'
 import { composeHit } from './search.ts'
 import {
   DEFAULT_SEARCH_LIMIT,
+  MAX_INDEX_TEXT_CHARS,
+  MAX_QUERY_CHARS,
+  MAX_SEARCH_LIMIT,
   MAX_TEXT,
   RECALL_LIMIT,
   SCHEMA_VERSION,
@@ -65,7 +68,7 @@ try {
 interface SqliteDatabase {
   exec(sql: string): void
   prepare(sql: string): {
-    run(...params: unknown[]): { changes: number }
+    run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint }
     get(...params: unknown[]): Record<string, unknown> | undefined
     all(...params: unknown[]): Array<Record<string, unknown>>
   }
@@ -91,17 +94,96 @@ function defaultDbPath(): string {
 // SQLite 实现
 // ---------------------------------------------------------------------------
 function ensureSchema(db: SqliteDatabase): void {
-  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS ftsevents USING fts5(${FTS_COLUMNS})`)
-  db.exec(
-    'CREATE TABLE IF NOT EXISTS session_state(' +
-      'session_id TEXT PRIMARY KEY, max_seq INTEGER NOT NULL DEFAULT -1, ' +
-      'dirty INTEGER NOT NULL DEFAULT 0, built_at INTEGER, docs INTEGER NOT NULL DEFAULT 0)',
-  )
-  db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)')
-  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-  const upsert = db
-    .prepare("INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-  upsert.run(String(SCHEMA_VERSION))
+  const versionRow = db.prepare('PRAGMA user_version').get()
+  const existingVersion = Number(versionRow?.user_version ?? 0)
+  if (Number.isFinite(existingVersion) && existingVersion > SCHEMA_VERSION) {
+    throw new Error(`unsupported future schema version ${existingVersion}`)
+  }
+
+  db.exec('BEGIN')
+  try {
+    db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS ftsevents USING fts5(${FTS_COLUMNS})`)
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS session_state(' +
+        'session_id TEXT PRIMARY KEY, max_seq INTEGER NOT NULL DEFAULT -1, ' +
+        'dirty INTEGER NOT NULL DEFAULT 0, built_at INTEGER, docs INTEGER NOT NULL DEFAULT 0)',
+    )
+    db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)')
+    // FTS UNINDEXED metadata cannot be efficiently filtered by session. Keep a
+    // compact indexed rowid map so rebuild/delete is O(rows in session), not
+    // O(all rows × sessions).
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS event_keys(' +
+        'session_id TEXT NOT NULL, seq INTEGER NOT NULL, rowid INTEGER NOT NULL, ' +
+        'PRIMARY KEY(session_id, seq)) WITHOUT ROWID',
+    )
+
+    const ftsColumns = new Set(
+      db.prepare('PRAGMA table_info(ftsevents)').all().map((row) => String(row.name ?? '')),
+    )
+    const stateColumns = new Set(
+      db.prepare('PRAGMA table_info(session_state)').all().map((row) => String(row.name ?? '')),
+    )
+    const metaColumns = new Set(
+      db.prepare('PRAGMA table_info(meta)').all().map((row) => String(row.name ?? '')),
+    )
+    const keyColumns = new Set(
+      db.prepare('PRAGMA table_info(event_keys)').all().map((row) => String(row.name ?? '')),
+    )
+    for (const column of ['tokens', 'text', 'session_id', 'seq', 'type', 'time', 'surface', 'anchor_key']) {
+      if (!ftsColumns.has(column)) throw new Error(`incompatible ftsevents schema: missing ${column}`)
+    }
+    for (const column of ['session_id', 'max_seq', 'dirty', 'built_at', 'docs']) {
+      if (!stateColumns.has(column)) throw new Error(`incompatible session_state schema: missing ${column}`)
+    }
+    for (const column of ['key', 'value']) {
+      if (!metaColumns.has(column)) throw new Error(`incompatible meta schema: missing ${column}`)
+    }
+    for (const column of ['session_id', 'seq', 'rowid']) {
+      if (!keyColumns.has(column)) throw new Error(`incompatible event_keys schema: missing ${column}`)
+    }
+
+    const mappingReady = db.prepare("SELECT value FROM meta WHERE key='event_keys_version'").get()
+    if (mappingReady?.value !== '1') {
+      db.exec('DELETE FROM event_keys')
+      db.exec(
+        'INSERT OR REPLACE INTO event_keys(session_id, seq, rowid) ' +
+          'SELECT session_id, CAST(seq AS INTEGER), rowid FROM ftsevents',
+      )
+      db.prepare(
+        "INSERT INTO meta(key, value) VALUES('event_keys_version', '1') " +
+          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      ).run()
+    }
+    const stateCoverage = db.prepare("SELECT value FROM meta WHERE key='state_coverage_version'").get()
+    if (stateCoverage?.value !== '1') {
+      // Repair legacy/partially migrated databases that contain logical rows
+      // without a corresponding materialized session_state row.
+      db.prepare(
+        'INSERT INTO session_state(session_id, max_seq, dirty, built_at, docs) ' +
+          'SELECT k.session_id, MAX(k.seq), 0, ?, COUNT(*) FROM event_keys k ' +
+          'LEFT JOIN session_state s ON s.session_id = k.session_id ' +
+          'WHERE s.session_id IS NULL GROUP BY k.session_id',
+      ).run(Date.now())
+      db.prepare(
+        "INSERT INTO meta(key, value) VALUES('state_coverage_version', '1') " +
+          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      ).run()
+    }
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+    db.prepare(
+      "INSERT INTO meta(key, value) VALUES('schema_version', ?) " +
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+    ).run(String(SCHEMA_VERSION))
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      /* no active transaction */
+    }
+    throw error
+  }
 }
 
 function rowToState(row: Record<string, unknown> | undefined, sessionId: string): SessionStateRow | undefined {
@@ -115,6 +197,31 @@ function rowToState(row: Record<string, unknown> | undefined, sessionId: string)
   }
 }
 
+function closeSqlite(db: SqliteDatabase | undefined): void {
+  if (db === undefined) return
+  try {
+    db.close()
+  } catch {
+    /* already closed */
+  }
+}
+
+/** 主库 + WAL sidecar 一起改名，避免新文件回放旧 -wal/-shm。 */
+function backupSqliteFiles(dbPath: string): string {
+  const backupPath = `${dbPath}.bak-${Date.now()}`
+  renameSync(dbPath, backupPath)
+  for (const suffix of ['-wal', '-shm'] as const) {
+    const src = `${dbPath}${suffix}`
+    if (!existsSync(src)) continue
+    try {
+      renameSync(src, `${backupPath}${suffix}`)
+    } catch {
+      /* sidecar 尽力而为；主文件已挪走 */
+    }
+  }
+  return backupPath
+}
+
 function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (msg: string) => void): SearchIndex {
   if (dbPath !== ':memory:') {
     try {
@@ -124,25 +231,25 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
     }
   }
 
-  let db: SqliteDatabase
+  let db: SqliteDatabase | undefined
   try {
     db = new DatabaseSync(dbPath)
     db.exec('PRAGMA journal_mode=WAL')
     db.exec('PRAGMA synchronous=NORMAL')
     ensureSchema(db)
   } catch (error) {
-    // Grok P2/G2 修复：坏库不直接降级内存（否则重启反复撞同一坏文件、持久索引报废）。
-    // 先改名备份 index.db.bak-<ts>，再重试一次新建；仍失败才降级内存并记录两路径。
+    closeSqlite(db)
+    db = undefined
     if (dbPath !== ':memory:') {
       try {
-        const backupPath = `${dbPath}.bak-${Date.now()}`
-        renameSync(dbPath, backupPath)
-        warn(`[memory-search] SQLite 打开失败，坏库已备份为 ${backupPath}，重建文件库`)
+        const backupPath = backupSqliteFiles(dbPath)
+        warn(`[memory-search] SQLite 打开失败，坏库已备份为 ${backupPath}（含 wal/shm），重建文件库`)
         db = new DatabaseSync(dbPath)
         db.exec('PRAGMA journal_mode=WAL')
         db.exec('PRAGMA synchronous=NORMAL')
         ensureSchema(db)
       } catch (retryError) {
+        closeSqlite(db)
         warn(
           `[memory-search] SQLite 打开/建表失败（备份重建也失败），降级为内存索引: ` +
             `${retryError instanceof Error ? retryError.message : String(retryError)}（原错误: ` +
@@ -156,7 +263,12 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
     }
   }
 
-  const selectState = db.prepare('SELECT session_id, max_seq, dirty, built_at, docs FROM session_state WHERE session_id = ?')
+  if (db === undefined) {
+    return createMemoryIndex(warn)
+  }
+  const sqlite = db
+
+  const selectState = sqlite.prepare('SELECT session_id, max_seq, dirty, built_at, docs FROM session_state WHERE session_id = ?')
   const insertState = db.prepare(
     'INSERT INTO session_state(session_id, max_seq, dirty, built_at, docs) VALUES (?,?,?,?,?) ' +
       'ON CONFLICT(session_id) DO UPDATE SET max_seq=excluded.max_seq, dirty=excluded.dirty, built_at=excluded.built_at, docs=excluded.docs',
@@ -165,8 +277,12 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
   const listStateIds = db.prepare('SELECT session_id FROM session_state')
 
   const insert = db.prepare(`INSERT INTO ftsevents(${FTS_COLUMNS_PLAIN}) VALUES (?,?,?,?,?,?,?,?)`)
-  const deleteOne = db.prepare('DELETE FROM ftsevents WHERE session_id = ? AND seq = ?')
-  const deleteAll = db.prepare('DELETE FROM ftsevents WHERE session_id = ?')
+  const selectKey = db.prepare('SELECT rowid FROM event_keys WHERE session_id = ? AND seq = ?')
+  const insertKey = db.prepare('INSERT OR REPLACE INTO event_keys(session_id, seq, rowid) VALUES (?,?,?)')
+  const deleteKey = db.prepare('DELETE FROM event_keys WHERE session_id = ? AND seq = ?')
+  const listSessionKeys = db.prepare('SELECT rowid FROM event_keys WHERE session_id = ?')
+  const deleteSessionKeys = db.prepare('DELETE FROM event_keys WHERE session_id = ?')
+  const deleteFtsRow = db.prepare('DELETE FROM ftsevents WHERE rowid = ?')
   const listAllStateRows = db.prepare('SELECT session_id, max_seq, dirty, built_at, docs FROM session_state')
   const countState = db.prepare('SELECT COUNT(*) AS c FROM session_state')
 
@@ -174,7 +290,9 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
   function materializeStateOnce(): void {
     const states = countState.get()
     if (states !== undefined && Number(states.c) > 0) return
-    const docs = db.prepare('SELECT session_id, seq FROM ftsevents').all()
+    // event_keys is the logical unique-key source. Reading ftsevents directly
+    // could count orphaned duplicate rows left by a pre-v2 interrupted build.
+    const docs = sqlite.prepare('SELECT session_id, seq FROM event_keys').all()
     if (docs.length === 0) return
     const perSession = new Map<string, { maxSeq: number; docs: number }>()
     for (const row of docs) {
@@ -228,22 +346,41 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
     insertState.run(sessionId, maxSeq, dirty === 1 ? 1 : prevDirty, prevBuiltAt, docs)
   }
 
+  function deleteSessionRows(sessionId: string): void {
+    const keys = listSessionKeys.all(sessionId)
+    for (const row of keys) {
+      const rowid = row.rowid
+      if (typeof rowid === 'number' || typeof rowid === 'bigint') deleteFtsRow.run(rowid)
+    }
+    deleteSessionKeys.run(sessionId)
+  }
+
+  function indexText(text: string): string {
+    return text.length > MAX_INDEX_TEXT_CHARS ? text.slice(0, MAX_INDEX_TEXT_CHARS) : text
+  }
+
   function upsertOne(record: IndexRecord): void {
-    // 幂等判定：已知水印覆盖该 seq → 该 (sessionId, seq) 已存在，先删后插
-    //（罕见路径：重放/重建竞态）；全新行直接 INSERT（批量增量主路径）。
-    const knownMax = maxSeqBySession.get(record.sessionId)
-    if (knownMax !== undefined && record.seq <= knownMax) {
-      deleteOne.run(record.sessionId, record.seq)
-    } else {
+    // event_keys is indexed by the real idempotency key, so consult it even
+    // when a damaged/legacy session_state watermark is missing. Relying only
+    // on max_seq can otherwise insert a duplicate orphan row.
+    const key = selectKey.get(record.sessionId, record.seq)
+    const rowid = key?.rowid
+    const replaced = typeof rowid === 'number' || typeof rowid === 'bigint'
+    if (replaced) {
+      deleteFtsRow.run(rowid)
+      deleteKey.run(record.sessionId, record.seq)
+    }
+    if (!replaced) {
       docCountBySession.set(record.sessionId, (docCountBySession.get(record.sessionId) ?? 0) + 1)
     }
     if (record.seq > (maxSeqBySession.get(record.sessionId) ?? -1)) {
       maxSeqBySession.set(record.sessionId, record.seq)
     }
-    const tokens = tokenize(record.text).join(' ')
-    insert.run(
+    const text = indexText(record.text)
+    const tokens = tokenize(text).join(' ')
+    const inserted = insert.run(
       tokens,
-      record.text,
+      text,
       record.sessionId,
       record.seq,
       record.type,
@@ -251,6 +388,40 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
       record.surface,
       record.anchorKey,
     )
+    insertKey.run(record.sessionId, record.seq, inserted.lastInsertRowid)
+  }
+
+  function validateRecords(records: IndexRecord[], rebuildSessionIds: string[]): void {
+    for (const sessionId of rebuildSessionIds) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new TypeError('rebuild session id must be a non-empty string')
+      }
+    }
+    for (const record of records) {
+      if (record === null || typeof record !== 'object') throw new TypeError('index record must be an object')
+      if (typeof record.sessionId !== 'string' || record.sessionId.length === 0) {
+        throw new TypeError('index record sessionId must be a non-empty string')
+      }
+      if (!Number.isSafeInteger(record.seq) || record.seq < 0) {
+        throw new TypeError('index record seq must be a non-negative safe integer')
+      }
+      if (typeof record.type !== 'string' || typeof record.text !== 'string') {
+        throw new TypeError('index record type/text must be strings')
+      }
+      if (!Number.isFinite(record.time)) throw new TypeError('index record time must be finite')
+      if (!['current', 'shadowed', 'log-only'].includes(record.surface)) {
+        throw new TypeError(`invalid index record surface: ${String(record.surface)}`)
+      }
+      if (record.anchorKey !== null && typeof record.anchorKey !== 'string') {
+        throw new TypeError('index record anchorKey must be a string or null')
+      }
+    }
+  }
+
+  function normalizeLimit(raw: number | undefined): number {
+    if (raw === undefined) return DEFAULT_SEARCH_LIMIT
+    if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_SEARCH_LIMIT
+    return Math.min(MAX_SEARCH_LIMIT, Math.max(1, Math.floor(raw)))
   }
 
   function searchImpl(query: string, options: SearchOptions = {}): SearchResult {
@@ -258,31 +429,38 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
       // L8/契约：空查询友好空结果（不报 E_EMPTY_QUERY；ADR 已记录）
       return { ok: true, hits: [], truncated: false }
     }
-    const terms = query
-      .toLowerCase()
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0)
+    const normalizedQuery = query.trim()
+    if (normalizedQuery.length > MAX_QUERY_CHARS) {
+      return {
+        ok: false,
+        hits: [],
+        truncated: false,
+        error: `query exceeds ${MAX_QUERY_CHARS} characters`,
+      }
+    }
+    // Stage 2 uses the same punctuation-free tokenizer as FTS. Whitespace
+    // splitting made `search, chat` falsely fail after a successful recall.
+    const terms = tokenize(normalizedQuery).map((term) => term.toLowerCase())
     if (terms.length === 0) return { ok: true, hits: [], truncated: false }
-    const limit = options.limit ?? DEFAULT_SEARCH_LIMIT
+    const limit = normalizeLimit(options.limit)
     const surface = options.surface ?? 'all'
 
     let rows: Array<Record<string, unknown>>
     try {
       // L2：统一使用 buildFtsQuery（全 token 双引号包裹，≤32 token）
-      const fts = buildFtsQuery(query)
+      const fts = buildFtsQuery(normalizedQuery)
       if (fts === '') return { ok: true, hits: [], truncated: false }
       // 性能处方（architect §(b)）：不做 SQL 全量排序（1M 匹配集排序为瓶颈），
       // 交由 FTS5 bm25 默认序 + LIMIT 300 提前截断；排序在 JS 侧对 ≤300 候选执行（下方 sortByRank）。
       if (surface === 'all') {
-        rows = db
+        rows = sqlite
           .prepare(
             `SELECT ${HIT_COLUMNS} FROM ftsevents WHERE ftsevents MATCH ? ` +
               `LIMIT ?`,
           )
           .all(fts, RECALL_LIMIT)
       } else {
-        rows = db
+        rows = sqlite
           .prepare(
             `SELECT ${HIT_COLUMNS} FROM ftsevents WHERE ftsevents MATCH ? AND surface = ? ` +
               `LIMIT ?`,
@@ -334,7 +512,7 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
             anchorKey: (row.anchor_key as string | null) ?? null,
             text,
           },
-          query,
+          normalizedQuery,
         ),
       )
     }
@@ -364,11 +542,22 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
       }
     },
     upsertRecords(records, rebuildSessionIds = []): void {
-      const rebuild = new Set(rebuildSessionIds ?? [])
+      const rebuildIds = rebuildSessionIds ?? []
+      validateRecords(records, rebuildIds)
+      const rebuild = new Set(rebuildIds)
+      const affected = new Set<string>(rebuild)
+      for (const record of records) affected.add(record.sessionId)
+      const mapSnapshot = new Map<string, { max: number | undefined; docs: number | undefined }>()
+      for (const sessionId of affected) {
+        mapSnapshot.set(sessionId, {
+          max: maxSeqBySession.get(sessionId),
+          docs: docCountBySession.get(sessionId),
+        })
+      }
       db.exec('BEGIN')
       try {
         for (const sessionId of rebuild) {
-          deleteAll.run(sessionId)
+          deleteSessionRows(sessionId)
           deleteState.run(sessionId)
           maxSeqBySession.delete(sessionId)
           docCountBySession.delete(sessionId)
@@ -381,12 +570,7 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
           upsertOne(record)
         }
         // 受影响会话重物化 state（rebuild 后 dirty 归 0）
-        const affected = new Set<string>(rebuild)
-        for (const record of records) affected.add(record.sessionId)
         for (const sessionId of affected) {
-          if (rebuild.has(sessionId) && records.every((r) => r.sessionId !== sessionId || r.surface === 'shadowed')) {
-            continue
-          }
           refreshState(sessionId, 0)
         }
         db.exec('COMMIT')
@@ -396,19 +580,31 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
         } catch {
           /* 已回滚 */
         }
+        // The SQLite transaction rolled back, so restore its in-memory mirror
+        // too. Disk-full/corruption failures must not poison later counts.
+        for (const [sessionId, previous] of mapSnapshot) {
+          if (previous.max === undefined) maxSeqBySession.delete(sessionId)
+          else maxSeqBySession.set(sessionId, previous.max)
+          if (previous.docs === undefined) docCountBySession.delete(sessionId)
+          else docCountBySession.set(sessionId, previous.docs)
+        }
         throw error
       }
     },
     removeSession(sessionId: string): void {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      db.exec('BEGIN')
       try {
-        deleteAll.run(sessionId)
-      } catch {
-        /* 幂等 */
-      }
-      try {
+        deleteSessionRows(sessionId)
         deleteState.run(sessionId)
-      } catch {
-        /* 幂等 */
+        db.exec('COMMIT')
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* no active transaction */
+        }
+        throw error
       }
       maxSeqBySession.delete(sessionId)
       docCountBySession.delete(sessionId)
@@ -442,6 +638,19 @@ function createSqliteIndex(dbPath: string, DatabaseSync: DatabaseCtor, warn: (ms
         if (prev !== undefined) insertState.run(sessionId, prev.max_seq, 0, prev.built_at, prev.docs)
       } catch {
         /* 幂等 */
+      }
+    },
+    advanceSessionWatermark(sessionId: string, maxSeq: number): void {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      if (!Number.isSafeInteger(maxSeq) || maxSeq < -1) return
+      const previous = maxSeqBySession.get(sessionId)
+      if (maxSeq > (previous ?? -1)) maxSeqBySession.set(sessionId, maxSeq)
+      try {
+        refreshState(sessionId, 0)
+      } catch (error) {
+        if (previous === undefined) maxSeqBySession.delete(sessionId)
+        else maxSeqBySession.set(sessionId, previous)
+        throw error
       }
     },
     listSessionIds(): string[] {
@@ -481,7 +690,7 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
     const prev = state.get(sessionId)
     state.set(sessionId, {
       sessionId,
-      maxSeq,
+      maxSeq: Math.max(prev?.maxSeq ?? -1, maxSeq),
       dirty: prev?.dirty ?? 0,
       builtAt: prev?.builtAt ?? Date.now(),
       docs: bucket.size,
@@ -492,13 +701,21 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
     if (typeof query !== 'string' || query.trim() === '') {
       return { ok: true, hits: [], truncated: false }
     }
-    const terms = query
-      .toLowerCase()
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0)
+    const normalizedQuery = query.trim()
+    if (normalizedQuery.length > MAX_QUERY_CHARS) {
+      return {
+        ok: false,
+        hits: [],
+        truncated: false,
+        error: `query exceeds ${MAX_QUERY_CHARS} characters`,
+      }
+    }
+    const terms = tokenize(normalizedQuery).map((term) => term.toLowerCase())
     if (terms.length === 0) return { ok: true, hits: [], truncated: false }
-    const limit = options.limit ?? DEFAULT_SEARCH_LIMIT
+    const rawLimit = options.limit
+    const limit = rawLimit === undefined || !Number.isFinite(rawLimit) || rawLimit <= 0
+      ? DEFAULT_SEARCH_LIMIT
+      : Math.min(MAX_SEARCH_LIMIT, Math.max(1, Math.floor(rawLimit)))
     const surface = options.surface ?? 'all'
 
     const candidates: IndexRecord[] = []
@@ -512,7 +729,7 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
     candidates.sort((a, b) => b.time - a.time || b.seq - a.seq)
     const candidatesHit = candidates
       .slice(0, RECALL_LIMIT)
-      .map((record) => composeHit(record, query))
+      .map((record) => composeHit(record, normalizedQuery))
     return { ok: true, hits: candidatesHit.slice(0, limit), truncated: candidatesHit.length >= limit }
   }
 
@@ -521,10 +738,41 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
     degraded: true,
     status,
     upsertRecords(records, rebuildSessionIds = []): void {
-      const rebuild = new Set(rebuildSessionIds ?? [])
+      const rebuildIds = rebuildSessionIds ?? []
+      for (const sessionId of rebuildIds) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0) {
+          throw new TypeError('rebuild session id must be a non-empty string')
+        }
+      }
+      for (const record of records) {
+        if (record === null || typeof record !== 'object') throw new TypeError('index record must be an object')
+        if (typeof record.sessionId !== 'string' || record.sessionId.length === 0) {
+          throw new TypeError('index record sessionId must be a non-empty string')
+        }
+        if (!Number.isSafeInteger(record.seq) || record.seq < 0) {
+          throw new TypeError('index record seq must be a non-negative safe integer')
+        }
+        if (typeof record.type !== 'string' || typeof record.text !== 'string') {
+          throw new TypeError('index record type/text must be strings')
+        }
+        if (!Number.isFinite(record.time)) throw new TypeError('index record time must be finite')
+        if (!['current', 'shadowed', 'log-only'].includes(record.surface)) {
+          throw new TypeError(`invalid index record surface: ${String(record.surface)}`)
+        }
+        if (record.anchorKey !== null && typeof record.anchorKey !== 'string') {
+          throw new TypeError('index record anchorKey must be a string or null')
+        }
+      }
+      const rebuild = new Set(rebuildIds)
       for (const sessionId of rebuild) {
         docs.delete(sessionId)
-        state.delete(sessionId)
+        state.set(sessionId, {
+          sessionId,
+          maxSeq: -1,
+          dirty: 0,
+          builtAt: Date.now(),
+          docs: 0,
+        })
       }
       for (const record of records) {
         if (rebuild.has(record.sessionId) && record.surface === 'shadowed') continue
@@ -533,7 +781,12 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
           bucket = new Map()
           docs.set(record.sessionId, bucket)
         }
-        bucket.set(record.seq, record)
+        bucket.set(record.seq, {
+          ...record,
+          text: record.text.length > MAX_INDEX_TEXT_CHARS
+            ? record.text.slice(0, MAX_INDEX_TEXT_CHARS)
+            : record.text,
+        })
         refreshState(record.sessionId)
       }
     },
@@ -562,6 +815,19 @@ function createMemoryIndex(warn: (msg: string) => void): SearchIndex {
     clearSessionDirty(sessionId: string): void {
       const prev = state.get(sessionId)
       if (prev !== undefined) state.set(sessionId, { ...prev, dirty: 0 })
+    },
+    advanceSessionWatermark(sessionId: string, maxSeq: number): void {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      if (!Number.isSafeInteger(maxSeq) || maxSeq < -1) return
+      const prev = state.get(sessionId)
+      const bucket = docs.get(sessionId)
+      state.set(sessionId, {
+        sessionId,
+        maxSeq: Math.max(prev?.maxSeq ?? -1, maxSeq),
+        dirty: prev?.dirty ?? 0,
+        builtAt: prev?.builtAt ?? Date.now(),
+        docs: bucket?.size ?? 0,
+      })
     },
     listSessionIds(): string[] {
       return [...state.keys()]

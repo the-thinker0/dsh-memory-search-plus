@@ -13,6 +13,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import {
   callRemote,
@@ -62,6 +63,7 @@ const DEBOUNCE_MS = 300
 const STATUS_POLL_MS = 5_000
 const TOAST_MS = 4_000
 const SEARCH_LIMIT = 60
+const MAX_QUERY_CHARS = 1024
 
 export type HitRole = 'user' | 'assistant' | 'tool' | 'other'
 
@@ -187,7 +189,9 @@ function MarkedText({ text, spans }: { text: string; spans: [number, number][] }
   return <>{nodes}</>
 }
 
-const ROLE_CHIPS: readonly RoleFilter[] = ['all', 'user', 'assistant', 'tool']
+// v1 UX（用户验收）：筛选只保留可见对话角色——全部 / 我（用户）/ Agent；
+// tool 与 'other' 命中随索引收缩（ADR-12：仅索引 user/assistant 可见文字）自然消失。
+const ROLE_CHIPS: readonly RoleFilter[] = ['all', 'user', 'assistant']
 
 export function SearchPanel({ t, bindingSession, openSession, remote }: PanelProps) {
   const overlay = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot)
@@ -212,7 +216,7 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
       if (seqRef.current !== seq) return
       setState({ kind: 'error', message: error instanceof Error ? error.message : String(error), errorCode: 'E_INTERNAL' })
     }
-  }, [])
+  }, [remote])
 
   // Debounced search on query change (300 ms).
   useEffect(() => {
@@ -237,13 +241,20 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
   // mounted, so `query` is read at open-time on purpose).
   useEffect(() => {
     if (!open) return
-    inputRef.current?.focus()
+    const focus = (): void => { inputRef.current?.focus() }
+    focus()
+    const frame = window.requestAnimationFrame(focus)
+    const timer = window.setTimeout(focus, 0)
     const q = query.trim()
     if (q !== '') {
       setState((previous) => ({ kind: 'searching', previous: previous.kind === 'done' ? previous.hits : [] }))
       const seq = seqRef.current + 1
       seqRef.current = seq
       void runSearch(q, seq)
+    }
+    return () => {
+      window.cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -252,8 +263,11 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
   useEffect(() => {
     if (!open) return
     let alive = true
+    let inFlight = false
     let timer: number | undefined
     const poll = async (): Promise<void> => {
+      if (inFlight) return
+      inFlight = true
       try {
         const payload = await callRemote(remote, 'status')
         if (!alive) return
@@ -261,6 +275,8 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
         setStatus(next)
       } catch {
         if (alive) setStatus({ phase: 'unknown', message: null, indexedSessions: null, indexedMessages: null })
+      } finally {
+        inFlight = false
       }
     }
     void poll()
@@ -269,7 +285,7 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
       alive = false
       if (timer !== undefined) window.clearInterval(timer)
     }
-  }, [open])
+  }, [open, remote])
 
   // Transient toast auto-clear.
   useEffect(() => {
@@ -291,7 +307,7 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
   const jumpToHit = async (hit: SearchHit): Promise<void> => {
     const queryTrimmed = query.trim()
     if (busyKey !== null) return
-    const key = `${hit.sessionId}:${hit.anchorKey}`
+    const key = `${hit.sessionId}:${hit.seq}`
     setBusyKey(key)
     try {
       // Binding may be undefined before the session is current; jumpToAnchor
@@ -347,8 +363,9 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
               : `${shownHits.length} / ${state.hits.length}`
           : t('panel.hint')
 
-  return (
-    <div className="msp-overlay-root" role="dialog" aria-label={t('panel.title')}>
+  return createPortal(
+    <div className="msp-overlay-layer">
+    <div className="msp-overlay-root" role="dialog" aria-modal="true" aria-label={t('panel.title')}>
       <header className="msp-panel-header">
         <span className="msp-panel-title" aria-hidden="true">{t('panel.title')}</span>
         <button type="button" className="msp-close-btn" aria-label={t('panel.close')} onClick={() => closeOverlay()}>
@@ -371,8 +388,11 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
           placeholder={t('panel.placeholder')}
           spellCheck={false}
           autoComplete="off"
+          autoFocus
+          maxLength={MAX_QUERY_CHARS}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            event.stopPropagation()
             if (event.key === 'Enter' && !event.nativeEvent.isComposing) flushSearch()
           }}
         />
@@ -427,13 +447,15 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
                 // Non-locatable hits (anchorKey null: todo/write, turn/end, …)
                 // are shown but never jump — rendered as a static row.
                 const locatable = hit.anchorKey !== ''
+                // v1: snippet 为主视觉（最前、占满剩余宽度），badge（我/Agent）
+                // 与时间收在右侧。
                 const content = (
                   <>
-                    <span className={`msp-hit-role msp-role-${roleOf(hit)}`}>
-                      {t(`role.${roleOf(hit)}`)}
-                    </span>
                     <span className="msp-hit-text">
                       <MarkedText text={view.text} spans={view.spans} />
+                    </span>
+                    <span className={`msp-hit-role msp-role-${roleOf(hit)}`}>
+                      {t(`role.${roleOf(hit)}`)}
                     </span>
                     <span className="msp-hit-side">
                       <span className="msp-hit-time">{absoluteTime(hit.time)}</span>
@@ -467,5 +489,7 @@ export function SearchPanel({ t, bindingSession, openSession, remote }: PanelPro
         ))}
       </div>
     </div>
+    </div>,
+    document.body,
   )
 }

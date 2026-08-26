@@ -1,20 +1,19 @@
 /**
- * extract — 事件文本抽取与锚点键（逐字节复刻 dsh extractSessionEventText 语义）。
+ * extract — 事件文本抽取与锚点键。
  *
- * QA 契约（tests/README.md；event-cases.json 的 expectedText 由 dsh 真实实现
- * extractSessionEventText 逐事件验证生成）：
+ * v1 索引范围（ADR-12，用户验收裁定）：只索引会话可见正文——
  *  - user/message → contentText(data.content)
  *  - assistant/message → contentText(data.message.content)
- *  - tool/call → joinText([data.name, data.arguments])
- *  - tool/result → joinText([contentText(message.content), error.name, error.code])
- *  - todo/write → joinText(todos.flatMap(t => [t.status, t.content]))
- *  - turn/end → turnEndText(reason)：error→joinText(["error",message])；
- *    aborted→"aborted"；max-tokens|interrupted→kind；completed→""；default→""
- *  - 其余类型/空文本 → ""（跳过索引）
+ *  - 其余类型（tool 调用/输出、todo、turn 统计等运行痕迹）→ ""（跳过索引）。
+ * 锚点键公式（消息级定位，与 dsh-client-ui-conversation chat projection 的
+ * conversationContextKey(kind,id)=`${kind.length}:${kind}${id}` 一致）：
+ *  - user/message → "13:input-message"+id
+ *  - assistant/message → "14:assistant-step"+turn+":"+step
+ *  - 其余 → null。
  * joinText = trim → filter(Boolean) → join("\n")。
  */
 
-import type { SessionEvent } from './types.ts'
+import { MAX_INDEX_TEXT_CHARS, type IndexRecord, type SessionEvent, type Surface } from './types.ts'
 
 /** trim → filter 空 → join("\n")。 */
 export function joinText(parts: readonly string[]): string {
@@ -54,21 +53,13 @@ export function contentText(content: unknown): string {
   return joinText(parts)
 }
 
-/** turn/end reason → 文本（与 dsh turnEndText 一致）。 */
-function turnEndText(reason: unknown): string {
-  if (reason === null || typeof reason !== 'object') return ''
-  const rec = reason as Record<string, unknown>
-  const kind = rec.kind
-  if (kind === 'error') {
-    const error = rec.error as Record<string, unknown> | undefined
-    return joinText(['error', typeof error?.message === 'string' ? error.message : ''])
-  }
-  if (kind === 'aborted') return 'aborted'
-  if (kind === 'max-tokens' || kind === 'interrupted') return String(kind)
-  return ''
-}
-
-/** 单事件文本抽取。返回 "" 表示该事件应跳过索引。 */
+/** 单事件文本抽取。返回 "" 表示该事件应跳过索引。
+ *
+ * ADR-12（v1 范围收敛——用户验收裁定）：只索引**会话可见正文**——
+ *  - user/message（用户发给 Agent 的可见文字）
+ *  - assistant/message（Agent 最终展示的可见文字，含正文中的代码块/Markdown/报错）
+ * tool 调用参数/输出、todo、turn 统计等运行痕迹**不进入索引**（避免技术噪声污染
+ * 结果与索引膨胀）；后续向 Memory Search 扩展时再放开。 */
 export function extractSessionEventText(event: SessionEvent): string {
   const data = event.data as Record<string, unknown> | null | undefined
   switch (event.type) {
@@ -76,30 +67,6 @@ export function extractSessionEventText(event: SessionEvent): string {
       return contentText(data?.content)
     case 'assistant/message':
       return contentText((data?.message as Record<string, unknown> | undefined)?.content)
-    case 'tool/call':
-      return joinText([
-        typeof data?.name === 'string' ? data.name : '',
-        typeof data?.arguments === 'string' ? data.arguments : '',
-      ])
-    case 'tool/result': {
-      const error = data?.error as Record<string, unknown> | undefined
-      return joinText([
-        contentText((data?.message as Record<string, unknown> | undefined)?.content),
-        typeof error?.name === 'string' ? error.name : '',
-        typeof error?.code === 'string' ? error.code : '',
-      ])
-    }
-    case 'todo/write': {
-      const todos = Array.isArray(data?.todos) ? (data.todos as Array<Record<string, unknown>>) : []
-      const parts: string[] = []
-      for (const todo of todos) {
-        parts.push(typeof todo?.status === 'string' ? todo.status : '')
-        parts.push(typeof todo?.content === 'string' ? todo.content : '')
-      }
-      return joinText(parts)
-    }
-    case 'turn/end':
-      return turnEndText(data?.reason)
     default:
       return ''
   }
@@ -138,4 +105,34 @@ export function anchorKeyFor(event: SessionEvent): string | null {
     default:
       return null
   }
+}
+
+/**
+ * Build index rows from a raw event log (readFrom / readSession).
+ * Used by the fast rebuild path so we do not also call filterEvents —
+ * those two persistence reads serialize on the same session id.
+ */
+export function buildIndexRecordsFromEvents(
+  sessionId: string,
+  events: readonly SessionEvent[],
+  surface: Surface = 'current',
+): IndexRecord[] {
+  const records: IndexRecord[] = []
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    if (!Number.isSafeInteger(event.seq) || event.seq! < 0) continue
+    const text = extractSessionEventText(event)
+    if (text.length === 0) continue
+    const bounded = text.length > MAX_INDEX_TEXT_CHARS ? text.slice(0, MAX_INDEX_TEXT_CHARS) : text
+    records.push({
+      sessionId,
+      seq: event.seq!,
+      type: event.type,
+      time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now(),
+      surface,
+      text: bounded,
+      anchorKey: anchorKeyFor(event),
+    })
+  }
+  return records
 }

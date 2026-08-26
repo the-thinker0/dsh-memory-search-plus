@@ -109,6 +109,10 @@ export interface SearchIndex {
   sessionState(sessionId: string): SessionStateRow | undefined
   markSessionDirty(sessionId: string): void
   clearSessionDirty(sessionId: string): void
+  /** Advance the raw-event watermark even when the suffix contains no
+   * indexable text. This prevents structural-only tails from being reread on
+   * every reconcile pass. */
+  advanceSessionWatermark(sessionId: string, maxSeq: number): void
   listSessionIds(): string[]
 }
 
@@ -150,21 +154,38 @@ export interface SessionPersistenceLike {
 }
 
 /** Compaction checkpoint predicate (dsh 0.1.1: user/message + plugin=compact). */
-export function isCompactionCheckpoint(event: SessionEvent): boolean {
-  const source = event.data?.source as Record<string, unknown> | undefined
+export function isCompactionCheckpoint(event: unknown): boolean {
+  if (event === null || typeof event !== 'object') return false
+  const candidate = event as SessionEvent
+  const source = candidate.data?.source as Record<string, unknown> | undefined
   return (
-    event.type === 'user/message' &&
+    candidate.type === 'user/message' &&
     source !== undefined &&
     source.kind === 'plugin' &&
     source.plugin === 'compact'
   )
 }
 
+/** Events that rewrite the visible session surface and therefore require an
+ * authoritative whole-session rebuild. Used by both the live event path and
+ * offline reconcile so compactions that happened while the plugin was down
+ * cannot leave ghost hits behind. */
+export function requiresSurfaceRebuild(event: unknown): boolean {
+  if (event === null || typeof event !== 'object') return false
+  return isCompactionCheckpoint(event) || (event as SessionEvent).type === 'compaction/prune'
+}
+
 export const MAX_TEXT = 4000
+/** Bound hostile/accidental paste-sized queries before Intl.Segmenter/FTS. */
+export const MAX_QUERY_CHARS = 1024
+/** A single tool result must not monopolize the process or grow SQLite
+ * without bound. One million UTF-16 code units still preserves a generous
+ * searchable prefix while placing a deterministic ceiling on per-row work. */
+export const MAX_INDEX_TEXT_CHARS = 1_000_000
 export const SNIPPET_RADIUS = 120
 export const RECALL_LIMIT = 300
 export const DEFAULT_SEARCH_LIMIT = 100
-export const SCHEMA_VERSION = 1
-export const DEFAULT_REINDEX_CONCURRENCY = 4
-export const MAX_REINDEX_CONCURRENCY = 8
+export const SCHEMA_VERSION = 2
+export const DEFAULT_REINDEX_CONCURRENCY = 8
+export const MAX_REINDEX_CONCURRENCY = 16
 export const MAX_SEARCH_LIMIT = 200

@@ -10,7 +10,7 @@ Memory Search Plus is an independent [DeepSeek Harness](https://github.com/deeps
 
 - **Search across all sessions, not just the open one.** Every indexed user message, assistant answer and tool call becomes searchable from one place.
 - **Full-text index, not a filter.** Built on SQLite FTS5 with a custom tokenizer pipeline (Intl.Segmenter for Chinese/English words, CJK bigrams and single characters, English case normalization), so Chinese substrings, English phrases, mixed-language queries and multi-keyword AND queries all work.
-- **Two-stage search for exact highlighting.** Stage 1 does fast FTS recall (time-descending top-N); stage 2 verifies candidates with literal matching and computes exact `spans` for snippet highlighting. `SearchHit.spans` are `[start, end)` character offsets **into the full message text** (the snippet is only a windowed excerpt), so the client can render precise highlights at any width. False positives from the FTS tokenizer never reach the UI.
+- **Two-stage search for exact highlighting.** Stage 1 reads a bounded FTS candidate window; stage 2 verifies candidates with literal matching, sorts the recalled hits by time, and computes exact `spans` for snippet highlighting. `SearchHit.spans` are `[start, end)` character offsets **into the full message text** (the snippet is only a windowed excerpt), so the client can render precise highlights at any width. False positives from the FTS tokenizer never reach the UI.
 - **Precise message targeting.** Results are grouped by session and time-descending; clicking a hit loads older history as needed, scrolls to the exact message and highlights it.
 - **ChatGPT/VSCode-style UI.** A "find in conversations" pill in the wide sidebar opens a floating results panel with type filters (All / Chat / Tools), a left-side result list and a right-side preview. Open it with the pill or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>.
 - **Incremental indexing.** New events are appended to the index as they arrive; compaction checkpoints rebuild only their session; removed sessions are deleted. A startup and every-5-minute background reconcile keeps the index consistent.
@@ -20,7 +20,7 @@ Memory Search Plus is an independent [DeepSeek Harness](https://github.com/deeps
 
 | Scenario | Target |
 | --- | --- |
-| First index, 10k sessions / 1M messages | < 60 s |
+| Local index write path, 1M synthetic messages | < 60 s |
 | Query (mixed Chinese/English/phrase) | < 300 ms |
 | Incremental update | only changed events are touched |
 

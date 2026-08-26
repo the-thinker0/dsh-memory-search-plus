@@ -43,6 +43,14 @@ describe.skipIf(notLoaded(mod))('RPC 层标题升级 (src/index.ts)', () => {
     expect(hits[0].sessionTitle).toBe('ses-cccc');
   });
 
+  it('readTitleSnapshots 卡住时按时回退，不阻塞搜索 RPC', async () => {
+    const hits = [makeHit('ses-timeout00', 'ses-time')];
+    const started = performance.now();
+    await (mod.mod as any).upgradeTitlesWith(hits, async () => new Promise(() => {}), 5);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(hits[0].sessionTitle).toBe('ses-time');
+  });
+
   it('扁平旧形状防御兼容（title 字符串）仍生效', () => {
     const hits = [makeHit('ses-dddddddd', 'ses-dddd')];
     (mod.mod as any).applyTitleObservations(hits, [{ sessionId: 'ses-dddddddd', title: '扁平标题' }]);

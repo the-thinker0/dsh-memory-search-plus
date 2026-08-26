@@ -1,0 +1,201 @@
+/** Failure, drift, and bounded-resource regressions not covered by the original
+ * happy-path contract suites. All file-backed cases live under os.tmpdir(). */
+import { afterEach, describe, expect, it } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { loadModule, notLoaded } from '../helpers/load-module'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const indexer = await loadModule(join(here, '..', '..', 'src', 'indexer.ts'))
+const types = await loadModule(join(here, '..', '..', 'src', 'types.ts'))
+const skip = notLoaded(indexer) || notLoaded(types)
+const roots: string[] = []
+const open: Array<{ close(): void }> = []
+
+afterEach(() => {
+  for (const index of open.splice(0)) {
+    try { index.close() } catch { /* already closed */ }
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+function pathFor(name = 'index.db'): string {
+  const root = mkdtempSync(join(tmpdir(), 'msp-robust-'))
+  roots.push(root)
+  return join(root, name)
+}
+
+function record(seq: number, text: string, sessionId = 'ses-robust') {
+  return {
+    sessionId,
+    seq,
+    type: 'user/message',
+    time: 1_700_000_000_000 + seq,
+    surface: 'current',
+    text,
+    anchorKey: null,
+  }
+}
+
+function create(options: Record<string, unknown> = {}) {
+  const index = (indexer.mod!.createSearchIndex as any)({ dbPath: pathFor(), ...options }) as any
+  open.push(index)
+  return index
+}
+
+describe.skipIf(skip)('robustness and drift guards', () => {
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: out-of-order gap insert keeps materialized counts exact', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([record(10, 'alpha')])
+    await idx.upsertRecords([record(5, 'beta')])
+    expect(idx.status().indexedDocs).toBe(2)
+    expect(idx.search('alpha').hits).toHaveLength(1)
+    expect(idx.search('beta').hits).toHaveLength(1)
+  })
+
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: an indexed empty session gets a durable state row', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([], ['empty-session'])
+    expect(idx.sessionState('empty-session')).toMatchObject({ maxSeq: -1, docs: 0, dirty: 0 })
+    expect(idx.status()).toMatchObject({ indexedSessions: 1, indexedDocs: 0 })
+  })
+
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: structural-only suffix can advance the raw-event watermark', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([], ['structural-session'])
+    idx.advanceSessionWatermark('structural-session', 42)
+    expect(idx.sessionState('structural-session')).toMatchObject({ maxSeq: 42, docs: 0 })
+  })
+
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: punctuation separators agree with FTS recall and highlighting', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([record(1, 'search chat')])
+    const result = idx.search('search, chat')
+    expect(result.ok).toBe(true)
+    expect(result.hits).toHaveLength(1)
+    expect(result.hits[0].spans.map(([s, e]: [number, number]) => result.hits[0].text.slice(s, e)))
+      .toEqual(['search', 'chat'])
+  })
+
+  it.each([
+    ['sqlite', {}],
+    ['memory fallback', { sqliteModule: null, warn: () => {} }],
+  ])('%s: invalid batch is rejected before any partial mutation', async (_name, options) => {
+    const idx = create(options)
+    await idx.upsertRecords([record(1, 'stable')])
+    expect(() => idx.upsertRecords([
+      record(2, 'must-not-appear'),
+      { ...record(3, 'invalid'), seq: Number.NaN },
+    ])).toThrow(/seq/)
+    expect(idx.status().indexedDocs).toBe(1)
+    expect(idx.search('must-not-appear').hits).toHaveLength(0)
+  })
+
+  it('oversized queries fail fast with a bounded error', async () => {
+    const idx = create()
+    const max = types.mod!.MAX_QUERY_CHARS as number
+    const result = idx.search('x'.repeat(max + 1))
+    expect(result).toMatchObject({ ok: false, hits: [], truncated: false })
+    expect(result.error).toContain(String(max))
+  })
+
+  it('an incompatible-but-openable schema is backed up and rebuilt', () => {
+    const dbPath = pathFor()
+    const broken = new DatabaseSync(dbPath)
+    broken.exec('CREATE VIRTUAL TABLE ftsevents USING fts5(tokens)')
+    broken.close()
+    const warnings: string[] = []
+    const idx = (indexer.mod!.createSearchIndex as any)({ dbPath, warn: (message: string) => warnings.push(message) }) as any
+    open.push(idx)
+    expect(idx.degraded).toBe(false)
+    expect(idx.status().indexedDocs).toBe(0)
+    expect(readdirSync(dirname(dbPath)).some((name) => /^index\.db\.bak-\d+$/.test(name))).toBe(true)
+    expect(warnings.some((message) => message.includes('坏库已备份'))).toBe(true)
+  })
+
+  it('an incompatible v2 event_keys table is detected before statement preparation', () => {
+    const dbPath = pathFor()
+    const broken = new DatabaseSync(dbPath)
+    broken.exec('CREATE VIRTUAL TABLE ftsevents USING fts5(tokens, text UNINDEXED, session_id UNINDEXED, seq UNINDEXED, type UNINDEXED, time UNINDEXED, surface UNINDEXED, anchor_key UNINDEXED)')
+    broken.exec('CREATE TABLE session_state(session_id TEXT PRIMARY KEY, max_seq INTEGER NOT NULL DEFAULT -1, dirty INTEGER NOT NULL DEFAULT 0, built_at INTEGER, docs INTEGER NOT NULL DEFAULT 0)')
+    broken.exec('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)')
+    broken.exec('CREATE TABLE event_keys(broken TEXT PRIMARY KEY)')
+    broken.prepare("INSERT INTO meta(key,value) VALUES('event_keys_version','1')").run()
+    broken.exec('PRAGMA user_version=2')
+    broken.close()
+    const idx = (indexer.mod!.createSearchIndex as any)({ dbPath, warn: () => {} }) as any
+    open.push(idx)
+    expect(idx.degraded).toBe(false)
+    expect(readdirSync(dirname(dbPath)).some((name) => /^index\.db\.bak-\d+$/.test(name))).toBe(true)
+  })
+
+  it('v1 database migrates its rowid map and remains deletable/searchable', async () => {
+    const dbPath = pathFor()
+    const old = new DatabaseSync(dbPath)
+    old.exec('CREATE VIRTUAL TABLE ftsevents USING fts5(tokens, text UNINDEXED, session_id UNINDEXED, seq UNINDEXED, type UNINDEXED, time UNINDEXED, surface UNINDEXED, anchor_key UNINDEXED)')
+    old.exec('CREATE TABLE session_state(session_id TEXT PRIMARY KEY, max_seq INTEGER NOT NULL DEFAULT -1, dirty INTEGER NOT NULL DEFAULT 0, built_at INTEGER, docs INTEGER NOT NULL DEFAULT 0)')
+    old.exec('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)')
+    old.prepare('INSERT INTO ftsevents(tokens,text,session_id,seq,type,time,surface,anchor_key) VALUES(?,?,?,?,?,?,?,?)')
+      .run('legacy', 'legacy payload', 'legacy-session', 7, 'user/message', 7, 'current', null)
+    old.prepare('INSERT INTO session_state VALUES(?,?,?,?,?)').run('legacy-session', 7, 0, 1, 1)
+    old.exec('PRAGMA user_version=1')
+    old.close()
+
+    const idx = (indexer.mod!.createSearchIndex as any)({ dbPath }) as any
+    open.push(idx)
+    expect(idx.search('legacy').hits).toHaveLength(1)
+    idx.removeSession('legacy-session')
+    expect(idx.status()).toMatchObject({ indexedSessions: 0, indexedDocs: 0 })
+  })
+
+  it('v2 migration repairs a partially missing session_state row without duplicates', async () => {
+    const dbPath = pathFor()
+    const old = new DatabaseSync(dbPath)
+    old.exec('CREATE VIRTUAL TABLE ftsevents USING fts5(tokens, text UNINDEXED, session_id UNINDEXED, seq UNINDEXED, type UNINDEXED, time UNINDEXED, surface UNINDEXED, anchor_key UNINDEXED)')
+    old.exec('CREATE TABLE session_state(session_id TEXT PRIMARY KEY, max_seq INTEGER NOT NULL DEFAULT -1, dirty INTEGER NOT NULL DEFAULT 0, built_at INTEGER, docs INTEGER NOT NULL DEFAULT 0)')
+    old.exec('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)')
+    old.exec('CREATE TABLE event_keys(session_id TEXT NOT NULL, seq INTEGER NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY(session_id,seq)) WITHOUT ROWID')
+    const inserted = old.prepare('INSERT INTO ftsevents(tokens,text,session_id,seq,type,time,surface,anchor_key) VALUES(?,?,?,?,?,?,?,?)')
+      .run('partial', 'partial state payload', 'partial-session', 9, 'user/message', 9, 'current', null)
+    old.prepare('INSERT INTO event_keys VALUES(?,?,?)').run('partial-session', 9, inserted.lastInsertRowid)
+    old.prepare("INSERT INTO meta(key,value) VALUES('event_keys_version','1')").run()
+    old.exec('PRAGMA user_version=2')
+    old.close()
+
+    const idx = (indexer.mod!.createSearchIndex as any)({ dbPath }) as any
+    open.push(idx)
+    expect(idx.status()).toMatchObject({ indexedSessions: 1, indexedDocs: 1 })
+    idx.upsertRecords([record(9, 'partial state replacement', 'partial-session')])
+    expect(idx.status()).toMatchObject({ indexedSessions: 1, indexedDocs: 1 })
+    expect(idx.search('replacement').hits).toHaveLength(1)
+    expect(idx.search('payload').hits).toHaveLength(0)
+  })
+
+  it('offline and live surface rewrite events share one predicate', () => {
+    const requires = types.mod!.requiresSurfaceRebuild as (event: unknown) => boolean
+    expect(requires({ type: 'compaction/prune' })).toBe(true)
+    expect(requires({
+      type: 'user/message',
+      data: { source: { kind: 'plugin', plugin: 'compact' } },
+    })).toBe(true)
+    expect(requires({ type: 'user/message', data: {} })).toBe(false)
+    expect(requires(null)).toBe(false)
+    expect(requires('malformed')).toBe(false)
+  })
+})

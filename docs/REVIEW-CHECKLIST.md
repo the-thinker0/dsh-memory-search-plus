@@ -9,16 +9,17 @@
 ## A. 契约与 Schema（对照 ARCHITECTURE.md §4.2 / §6）
 
 - [ ] A1 DB 路径 = `${DSH_HOME ?? ~/.dsh}/storages/memory-search/index.db`，`mkdir -p recursive`
-- [ ] A2 `PRAGMA journal_mode=WAL; synchronous=NORMAL; user_version=1`（含双重 schema 版本：`meta.schema_version`）
+- [ ] A2 `PRAGMA journal_mode=WAL; synchronous=NORMAL; user_version=2`（含双重 schema 版本：`meta.schema_version`，v1→v2 原子迁移）
 - [ ] A3 `ftsevents` FTS5 列为 `tokens, text UNINDEXED, session_id UNINDEXED, seq UNINDEXED, type UNINDEXED, time UNINDEXED, surface UNINDEXED, anchor_key UNINDEXED`
 - [ ] A4 `session_state` 表存在（session_id 主键、max_seq、dirty、built_at、docs）（ADR-3 列名以 built_at 定稿；max_seq/dirty 与 ftsevents 行同事务更新）
-- [ ] A5 `meta` KV 表存在（schema_version / built_at / last_reconcile_at）
+- [ ] A5 `meta` KV 表存在（schema_version / event_keys_version / state_coverage_version）
+- [ ] A5b `event_keys(session_id,seq,rowid)` 存在；重建/删除不按 UNINDEXED `session_id` 全表扫描
 - [ ] A6 空文本事件不索引（structural 事件与空串跳过）
 - [ ] A7 幂等键 `(sessionId, seq)`（同键重放不重复计数）；重建时 `rebuildSessionIds` 会话**丢弃 `surface==='shadowed'`**，保留 current/log-only（§4.2-2/QA 测试契约）
 - [ ] A8 RPC 三个方法名、请求/响应字段与 §6 一致：`search/status/reindex`；SearchHit 字段全集 = QA 契约 `{sessionId,sessionTitle,seq,type,role,time,anchorKey,text,snippet,spans,matchCount}`（**无 snippetStart/surface**）；truncated 语义正确（`hits.length >= limit`）
 - [ ] A8.1 传输载体 = ADR-8 `@Remote`（Host `TypertRemoteService`+`@Remote`，Client `inject ['remote','remote.memorySearch']` → `ctx.remote.memorySearch.*`；无 harness.handle/host.call）；错误码收敛 = ADR-9（E_NOT_READY/E_INTERNAL，空查询 ok:true 空 hits，limit 1..200）
 - [ ] A8.2 **运行时 RPC 冒烟**：打开面板真实发起一次 search/status（t9/t14 验证 `remote.memorySearch` 运行时可达，非仅 tsc；client-runtime 类型未见 remote 声明，必须运行验证）
-- [ ] A9 错误信封统一 `{ok:false, error:{code:'E_*', message}}`；错误码与 ADR-9 收敛表一致（E_NOT_READY/E_INTERNAL）
+- [ ] A9 错误信封统一 `{ok:false, error:{code:'E_*', message}}`；错误码与 ADR-9 收敛表一致（E_NOT_READY/E_QUERY_TOO_LONG/E_INTERNAL）
 - [ ] A10 Host 插件导出 `{name:'memory-search', inject:[], apply}`（与 cordis.patch.yml id 一致）；`@Remote` 方法经 Cordis 服务暴露
 - [ ] A11 响应 `text` 截断 ≤4000；**spans 相对截断后 text**（QA 硬断言 `h.text.slice(s,e)`）；snippet 为首匹配 ±120 窗口（§5.2/§5.3/ADR-1·ADR-6）
 - [ ] A12 纯 JSON 往返：无 Service/Session/function 进入响应；无 live 对象被 stringify/枚举/复制（§3.3）
@@ -54,7 +55,7 @@
 
 ## D. 二段式搜索（§5）
 
-- [ ] D1 阶段1：MATCH + `ORDER BY (surface='current') DESC, time DESC LIMIT 300`（常量 RECALL_LIMIT=300）
+- [ ] D1 阶段1：MATCH + `LIMIT 300` 有界召回（不做全匹配集 SQL 排序）；阶段2仅保证候选窗内 `current/time/seq` 排序，并在文档中明确非全库严格 newest-300
 - [ ] D2 阶段2：**逐词 AND 校验**（tokens.every(includes)），不得以整串 `indexOf(q)` 为主校验（多词查询必 0 命中）；不通过→丢弃（ADR-4 强化）
 - [ ] D3 spans（命中层）：相对响应 text（截断后）、不重叠贪婪；短语用 `computeSpans(text,q)` 精确定位，多词不连续时逐 token 定位并合并重叠区间（相邻不合并）；QA 硬断言 `h.text.slice(s,e)` 为匹配串
 - [ ] D4 snippet（`buildSnippet(text,spans,radius=120)` 纯函数）：首匹配中心 ±120 窗口；函数返回 `{snippet,spans,start}`——spans 相对 snippet（QA 断言 `r.snippet.slice(s,e)`）；spans 空时前缀预览 ≤240 字符；不抛异常
@@ -84,7 +85,7 @@
 - [ ] F2 查询 p95 < 300 ms（中文/英文/多关键词 ×100 次）；bench 有表格输出
 - [ ] F3 增量 10 万事件摊薄 < 1 ms/事件
 - [ ] F4 单会话重建 < 1 s（数千事件规模；不含 filterEvents 读取时间）
-- [ ] F5 无 O(N²) 陷阱：recall 上限 300；spans/verify 线性；标题每查询一次
+- [ ] F5 无 O(N²) 陷阱：recall 上限 300；spans/verify 线性；标题每查询一次且 1.5s 超时回退
 - [ ] F6 索引体积合理（记录 1M 规模估算 token 膨胀，二元组冗余在预算内；基准记录体积）
 
 ## G. 降级与健壮性（§9）

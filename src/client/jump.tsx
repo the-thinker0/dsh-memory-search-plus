@@ -44,8 +44,10 @@ export type JumpOutcome =
 
 const TARGET_FLASH_MS = 1_200
 const TEXT_MARK_MS = 2_500
-const FRAME_WAITS = 8
-const BINDING_WAITS = 60
+// 用户验收反馈：定位"根本到不了"——首次打开冷会话时 binding/投影/渲染链路
+// 可能超过 1s，放宽等待窗口（帧数按 60fps 折算 ≈ 0.5s / 5s）。
+const FRAME_WAITS = 30
+const BINDING_WAITS = 300
 
 function waitFrame(): Promise<void> {
   return new Promise((resolve) => {

@@ -77,7 +77,7 @@
 │  Client 搜索框 (input) ──debounce 300ms──▶ remote.memorySearch.search(...)      │
 │                                                   │                            │
 │  Host: validate → tokenize(q) → 阶段1 FTS MATCH                                  │
-│         (surface='current' 优先, time DESC, LIMIT 300)                          │
+│         (无全量排序的有界候选窗, LIMIT 300)                                      │
 │                  → 阶段2 精确校验 indexOf + spans + snippet(截断text上)          │
 │                  → readTitleSnapshots(unique sessionIds) → 按 time DESC         │
 │                  ──▶ { ok, hits, truncated } (纯 JSON)                          │
@@ -134,11 +134,11 @@
 
 - 路径：`${process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')}/storages/memory-search/index.db`（`mkdir -p recursive`）；`dbPath: ':memory:'` 亦支持（QA 测试契约，内存库不持久化）。
 - 单进程写者假设：`DatabaseSync` 独占打开；若二次实例打开失败 → 降级内存模式并 `console.warn`。
-- `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA user_version=1;`（`:memory:` 跳过 WAL；close 后重开同路径数据仍在——QA 测试契约）。
-- schema 版本双重记录：`PRAGMA user_version` + `meta` 表 `schema_version`（迁移入口，未来 v2/v3 兼容）。
+- `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA user_version=2;`（`:memory:` 跳过 WAL；close 后重开同路径数据仍在——QA 测试契约）。
+- schema 版本双重记录：`PRAGMA user_version` + `meta` 表 `schema_version`；v2 新增 `event_keys` 并从 v1 原子回填。
 - 索引是**可重建缓存**：损坏时允许备份重建（见 §9），不做数据承诺。
 
-### 4.2 Schema（v1）—— **契约（Contract）**
+### 4.2 Schema（v2）—— **契约（Contract）**
 
 ```sql
 -- 搜索正文：预分词 tokens + 原文 + 元数据（全部非全文列 UNINDEXED）
@@ -167,7 +167,16 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
--- meta 键：schema_version、built_at、last_reconcile_at
+-- meta 键：schema_version、event_keys_version、state_coverage_version
+
+-- FTS5 的 UNINDEXED session_id 无法高效删除；辅助表把会话重建/删除约束为
+-- O(该会话文档数)，并维持 (session_id, seq) 幂等键。
+CREATE TABLE IF NOT EXISTS event_keys (
+  session_id TEXT NOT NULL,
+  seq        INTEGER NOT NULL,
+  rowid      INTEGER NOT NULL,
+  PRIMARY KEY(session_id, seq)
+) WITHOUT ROWID;
 ```
 
 **契约规则（Rows 均为行为契约，实现不得偏离）**：
@@ -177,7 +186,7 @@ CREATE TABLE IF NOT EXISTS meta (
 3. **shadowed 语义（实测确认）**：surface 实测值 `current` / `shadowed` / `log-only`（dsh `foldSurface`）；压缩检查点后旧表面为 `shadowed`。**`rebuildSessionIds` 指定的整会话重建必须丢弃该会话 `surface==='shadowed'` 的记录**，保留 current/log-only（被压缩替换的消息已不可见/不可定位，不得成为幽灵命中）。调用方约定：凡来自 `filterEvents` 的全量记录集一律以 `rebuildSessionIds` 传入（含首次全量建库）；来自 `session/event` 的增量记录不传（增量自标 `current`，无 shadowed，见 §7）。
 4. 插入/删除**必须同步更新** `session_state.max_seq`（插入取事件 seq；整会话重建后取重建源的最大 seq；删会话则删除行）。
 5. 全量重建 = 事务分批（建议每批 500 ~ 1000 行），每批之间 `await setImmediate` 让出事件循环。
-6. FTS5 删除语义：**先收集 rowid 再逐条 DELETE**（`SELECT rowid FROM ftsevents WHERE session_id = ?` → `DELETE FROM ftsevents WHERE rowid = ?`），同一事务内完成；性能受限时可引入 `(session_id, seq) → rowid` 映射表（实现细节，非契约）。
+6. FTS5 删除语义：从 `event_keys` 按 `session_id` 收集 rowid，再逐条 `DELETE FROM ftsevents WHERE rowid = ?`，最后删除辅助键；FTS 行、辅助键和 `session_state` 必须在同一事务内提交/回滚。
 
 ### 4.3 分词策略（tokenizer.ts）—— **契约**
 
@@ -195,7 +204,7 @@ tokenize(text: string): string[]
 - 中文词来自 Segmenter；bigram/单字是**召回冗余**，保证 substring 级命中（"聊天记录" 命中 "查找聊天记录"）。
 - 查询侧使用**同一函数**；FTS 查询构造 `buildFtsQuery(text: string): string`：`tokenize(text)` 后 `tokens.map(t => '"' + t + '"').join(' ')`（FTS5 空格 = 隐式 AND，与显式 `AND` 等价；测试契约要求引号外无运算符）。引号包裹规避 FTS 元字符（`" * ^ : ( )` 等），token 集合只含 `[\p{L}\p{N}]` 所以天然无引号；英文 token 已小写，与索引一致。
 - **≥2 字符 token 必须全部进入查询**；单字符 token 允许取舍但**推荐包含**（保证单字检索 recall，如查询 "聊"）。
-- token 数量上限：查询取前 32 个（防极端长查询）；空 token 列表 = 空查询（阶段1 直接返回 0 候选）→ **空查询返回 `ok:true + 空 hits`**（ADR-9 定案：不产生 `E_EMPTY_QUERY`）。
+- 查询字符串上限 1024 个 UTF-16 code unit；超限在 RPC/索引边界快速拒绝。token 数量上限：查询取前 32 个（防极端长查询）；空 token 列表 = 空查询（阶段1 直接返回 0 候选）→ **空查询返回 `ok:true + 空 hits`**（ADR-9 定案：不产生 `E_EMPTY_QUERY`）。
 - 单字 CJK 查询（如 "聊"）：token 为 "聊"，FTS `"聊"` 直接命中单字词项；无需 LIKE 兜底。
 
 ### 4.4 文本抽取与锚点（extract.ts）—— **契约**
@@ -227,12 +236,11 @@ tokenize(text: string): string[]
 SELECT rowid, text, session_id, seq, type, time, surface, anchor_key
 FROM ftsevents
 WHERE ftsevents MATCH ?              -- buildFtsQuery 输出：'"tok1" "tok2" ...'（隐式 AND）
-ORDER BY (surface = 'current') DESC, time DESC
 LIMIT 300;
 ```
 
-- `surface='current'` 优先**仅用于召回优先级**（新旧 surface 同批候选，被替换 surface 的命中靠后，物理一致性由后续校验保证），**最终排序不受 surface 影响**。
-- 候选上限 300（常量 `RECALL_LIMIT`），控制阶段 2 成本。
+- 候选上限 300（常量 `RECALL_LIMIT`），控制阶段 2 成本并避免对宽词的全匹配集做 SQL 排序。
+- SQLite 在无 `ORDER BY` 时不保证全局相关性/时间序；阶段 2 只对这 300 个候选按 `current → time DESC → seq DESC` 排序，最终命中再按 `time DESC → seq DESC`。因此这是“候选窗内时间序”，不是全库宽词的严格 newest-300。
 - 召回 0 行 → 直接返回空结果（无需阶段 2）。
 
 ### 5.2 阶段 2：精确校验 + spans + snippet（verify）
@@ -252,9 +260,9 @@ LIMIT 300;
 
 ### 5.3 text 截断与偏移一致性（**契约**）
 
-- 入库 text 为完整抽取文本；响应中 `text` 截断为前 `MAX_TEXT_CHARS = 4000` 字符：`textRes = text.slice(0, 4000)`。
+- 单条入库 text 最多保留前 `MAX_INDEX_TEXT_CHARS = 1,000,000` 字符，防止异常工具输出无界占用 CPU/内存/磁盘；响应中 `text` 再截断为前 `MAX_TEXT_CHARS = 4000` 字符：`textRes = text.slice(0, 4000)`。
 - **spans 一律相对 `textRes`（截断后）计算**（QA 测试契约：`h.text.slice(s, e)` 即匹配串；`h.text.length ≤ 4000`）。
-- 阶段 2 校验在截断前全文本执行（不因截断丢命中）；匹配完全落在 4000 之后时该命中保留但 spans 为空、matchCount=0。
+- 阶段 2 校验在入库的有界全文本上执行（不因响应截断丢命中）；匹配完全落在 4000 之后时该命中保留但 spans 为空、matchCount=0。
 
 ### 5.4 排序、分组与标题（**契约**）
 
@@ -298,7 +306,7 @@ LIMIT 300;
 { ok: false, error: { code: 'E_*', message: string } }
 ```
 
-错误码（ADR-9 收敛）：`E_NOT_READY`（索引未就绪，见 §9）、`E_INTERNAL`（数据库/内部异常；message 可含细节，不泄漏 live 对象）。空查询返回 `{ok:true, hits:[], truncated:false}`（不报错）；`limit` 非法取默认 100，超 200 取 200。
+错误码（ADR-9 收敛）：`E_NOT_READY`（索引未就绪，见 §9）、`E_QUERY_TOO_LONG`（查询超过 1024 字符）、`E_INTERNAL`（数据库/内部异常；message 可含细节，不泄漏 live 对象）。空查询返回 `{ok:true, hits:[], truncated:false}`（不报错）；`limit` 非法取默认 100，超 200 取 200。
 
 ### 6.2 `memory-search/status`
 

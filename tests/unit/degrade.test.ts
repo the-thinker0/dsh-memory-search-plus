@@ -12,7 +12,7 @@
  * 触发而非真实删除内置模块；真实缺失时的行为由「无静态 import」静态守卫兜底。
  */
 import { describe, it, expect } from 'vitest';
-import { readFileSync, existsSync, mkdtempSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -86,5 +86,37 @@ describe('静态守卫：node:sqlite 不得静态 import（真实缺失时不炸
     const src = readFileSync(pluginSrc, 'utf8');
     const staticImport = /^\s*import\s+[^;]*from\s+['"]node:sqlite['"]/m.test(src);
     expect(staticImport, '存在静态 import node:sqlite').toBe(false);
+  });
+});
+
+describe.skipIf(notLoaded(indexerMod))('G2 坏库备份重建（src/indexer.ts）', () => {
+  it('非 SQLite 文件 + wal/shm sidecar → 改名备份后重建文件库，不降级内存', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'msp-g2-'));
+    const dbPath = join(dir, 'index.db');
+    writeFileSync(dbPath, 'this is not a sqlite database');
+    writeFileSync(`${dbPath}-wal`, 'stale-wal');
+    writeFileSync(`${dbPath}-shm`, 'stale-shm');
+    const warnings: string[] = [];
+    const idx = (indexerMod.mod!.createSearchIndex as any)({
+      dbPath,
+      warn: (msg: string) => warnings.push(msg),
+    }) as any;
+    try {
+      expect(idx.degraded).toBe(false);
+      await idx.upsertRecords(basic.records);
+      expect(idx.status().indexedDocs).toBe(basic.records.length);
+      const names = readdirSync(dir);
+      expect(
+        names.some((n: string) => /^index\.db\.bak-\d+$/.test(n)),
+        `expected main bak, got ${names.join(', ')}`,
+      ).toBe(true);
+      const walAtLive = existsSync(`${dbPath}-wal`) ? readFileSync(`${dbPath}-wal`, 'utf8') : '';
+      const shmAtLive = existsSync(`${dbPath}-shm`) ? readFileSync(`${dbPath}-shm`, 'utf8') : '';
+      expect(walAtLive).not.toBe('stale-wal');
+      expect(shmAtLive).not.toBe('stale-shm');
+      expect(warnings.some((w) => w.includes('坏库已备份'))).toBe(true);
+    } finally {
+      try { idx.close(); } catch { /* ignore */ }
+    }
   });
 });

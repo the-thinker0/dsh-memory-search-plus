@@ -2,13 +2,11 @@
  * memory-search-plus — Client→Host RPC bridge.
  *
  * STATIC plugin path: the call goes through the @Remote Service namespace
- * (`remote.memorySearch`), injected via Cordis exactly like ui-goal's
- * `remote.goals`. The plugin declares `'remote'` + `'remote.memorySearch'`
- * in its inject list; `ctx.remote.memorySearch` is the typed Remote face
- * with `search`/`status`/`reindex` methods resolving our contract payloads
- * (`{ok, …}` / `{ok:false, error:{code,message}}` — normalization below is
- * unchanged). The old dynamic-plugin global host bridge is intentionally NOT
- * used in production code.
+ * (`remote.memorySearch`) after this client $mounts its own contribution
+ * (see remote.ts). Methods resolve contract payloads (`{ok, …}` /
+ * `{ok:false, error:{code,message}}`); the gateway client face may box the
+ * Host JSON as `{ok:true, value}` and `callRemote` unwraps that. The old
+ * dynamic-plugin global host bridge is intentionally NOT used.
  */
 
 /** One search hit as returned by `memory-search/search`. */
@@ -67,15 +65,30 @@ export interface RemoteMemorySearch {
 
 export type RemoteMethod = 'search' | 'status' | 'reindex'
 
+/**
+ * The gateway client face returns `{ ok: true, value: <host json> }`. Host
+ * methods already return `{ ok, hits|started|ready, … }`. Unwrap the box so
+ * normalizeSearch/normalizeStatus see the contract payload. Direct Host-shaped
+ * returns (unit tests, older carriers) pass through.
+ */
+export function unwrapRemotePayload(payload: unknown): unknown {
+  if (payload === null || typeof payload !== 'object') return payload
+  if (!Object.prototype.hasOwnProperty.call(payload, 'value')) return payload
+  const record = payload as { ok?: unknown; value?: unknown }
+  if (record.ok !== true) return payload
+  if (Object.prototype.hasOwnProperty.call(payload, 'hits')) return payload
+  return record.value
+}
+
 /** Dispatch one RPC call through the injected Remote face. */
 export async function callRemote(remote: RemoteMemorySearch, method: RemoteMethod, args?: unknown): Promise<unknown> {
   switch (method) {
     case 'search':
-      return remote.search(args as { query: string; limit?: number })
+      return unwrapRemotePayload(await remote.search(args as { query: string; limit?: number }))
     case 'status':
-      return remote.status()
+      return unwrapRemotePayload(await remote.status())
     case 'reindex':
-      return remote.reindex()
+      return unwrapRemotePayload(await remote.reindex())
   }
 }
 
@@ -86,7 +99,7 @@ function toEpoch(value: unknown): number {
     const parsed = Date.parse(value)
     if (Number.isFinite(parsed)) return parsed
   }
-  return Date.now()
+  return 0
 }
 
 function asString(value: unknown, fallback: string): string {
@@ -108,14 +121,14 @@ function errorOf(record: { error?: unknown; message?: unknown }): { code: string
   return { code: message.startsWith('E_') ? message : 'E_INTERNAL', message }
 }
 
-function toSpans(value: unknown): readonly (readonly [number, number])[] {
+function toSpans(value: unknown, maxEnd: number): readonly (readonly [number, number])[] {
   if (!Array.isArray(value)) return []
   const spans: [number, number][] = []
   for (const item of value) {
     if (!Array.isArray(item) || item.length < 2) continue
     const start = typeof item[0] === 'number' && Number.isFinite(item[0]) ? item[0] : -1
     const end = typeof item[1] === 'number' && Number.isFinite(item[1]) ? item[1] : -1
-    if (start >= 0 && end >= start) spans.push([start, end])
+    if (start >= 0 && end > start && start < maxEnd) spans.push([start, Math.min(end, maxEnd)])
   }
   return spans
 }
@@ -130,7 +143,7 @@ export function normalizeSearch(payload: unknown): SearchResult {
     const failure = errorOf(record)
     return { hits: [], error: failure.message, errorCode: failure.code, truncated: false }
   }
-  const raw = Array.isArray(record.hits) ? record.hits : []
+  const raw = Array.isArray(record.hits) ? record.hits.slice(0, 200) : []
   const hits: SearchHit[] = []
   for (const item of raw) {
     if (item === null || typeof item !== 'object') continue
@@ -141,19 +154,23 @@ export function normalizeSearch(payload: unknown): SearchResult {
     // never jumpable), normalized to ''.
     const anchorKey = asString(h.anchorKey, '')
     if (sessionId === '') continue
-    const text = asString(h.text, '')
+    const text = asString(h.text, '').slice(0, 4000)
+    const spans = toSpans(h.spans, text.length)
+    const rawMatchCount = h.matchCount
     hits.push({
       sessionId,
-      sessionTitle: asString(h.sessionTitle, ''),
+      sessionTitle: asString(h.sessionTitle, '').slice(0, 1000),
       seq: typeof h.seq === 'number' ? h.seq : 0,
       type: asString(h.type, ''),
       role: asString(h.role, ''),
       time: toEpoch(h.time),
       anchorKey,
       text,
-      snippet: asString(h.snippet, text),
-      spans: toSpans(h.spans),
-      matchCount: typeof h.matchCount === 'number' ? h.matchCount : 1,
+      snippet: asString(h.snippet, text).slice(0, 4000),
+      spans,
+      matchCount: typeof rawMatchCount === 'number' && Number.isFinite(rawMatchCount) && rawMatchCount >= 0
+        ? Math.floor(rawMatchCount)
+        : spans.length,
     })
   }
   return { hits, error: null, errorCode: null, truncated: record.truncated === true }

@@ -15,7 +15,7 @@
  * 结果确定性：mulberry32 固定种子 → 可复现。
  */
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,15 +25,21 @@ function opt(name, dflt) {
   const i = args.indexOf(name);
   return i >= 0 ? (i + 1 < args.length ? args[i + 1] : dflt) : dflt;
 }
+function boundedNumber(name, dflt, min, max) {
+  const raw = Number(opt(name, dflt));
+  if (!Number.isFinite(raw)) throw new TypeError(`${name} 必须是有限数字`);
+  return Math.min(max, Math.max(min, Math.floor(raw)));
+}
 const ROWS_RAW = Number(opt('--rows', 100_000));
 const ROWS_CAP = 200_000;
-const ROWS = Number.isFinite(ROWS_RAW) ? Math.min(ROWS_CAP, Math.max(1, ROWS_RAW)) : 100_000;
+if (!Number.isFinite(ROWS_RAW)) throw new TypeError('--rows 必须是有限数字');
+const ROWS = Math.min(ROWS_CAP, Math.max(1, Math.floor(ROWS_RAW)));
 if (ROWS_RAW > ROWS_CAP) {
   console.error(`[bench] --rows ${ROWS_RAW} 超过安全顶 ${ROWS_CAP}，已截断。更大的 MATCH 压力请用 scripts/stress.mjs，不要靠堆行数。`);
 }
-const SESSIONS = Number(opt('--sessions', 1_000));
-const QUERIES = Number(opt('--queries', 100));
-const SEED = Number(opt('--seed', 20260825));
+const SESSIONS = boundedNumber('--sessions', 1_000, 1, 10_000);
+const QUERIES = boundedNumber('--queries', 100, 1, 1_000);
+const SEED = boundedNumber('--seed', 20260825, 0, 0xffff_ffff);
 const IMPL = opt('--impl', null);
 
 // ---------------- deterministic PRNG ----------------
@@ -148,7 +154,8 @@ function referenceBuild(rows, db) {
 
 /**
  * 变体 A（改进前）：SQL 侧 ORDER BY surface=current→time DESC→seq DESC（对全匹配集排序）。
- * 变体 B（改进后）：SQL 仅 MATCH + LIMIT 300（bm25 序），JS 侧对 ≤300 候选排序（语义与 A 一致）。
+ * 变体 B（改进后）：SQL 仅 MATCH + LIMIT 300（有界候选窗），JS 侧对 ≤300 候选排序。
+ * 注意：SQLite 未显式 ORDER BY 时不保证全局相关性/时间序；B 只保证候选窗内排序。
  */
 function referenceSearchSql(db, q) {
   const fts = buildFtsQuery(q);
@@ -202,12 +209,17 @@ async function main() {
   const rows = genRows();
   console.log(`\n=== dsh-memory-search-plus bench (rows=${rows.length}, sessions=${SESSIONS}, queries=${QUERIES}) ===\n`);
   console.log(`生成 ${rows.length} 条模拟事件 (${SESSIONS} 会话) 完成`);
-  const dbPath = join(mkdtempSync(join(tmpdir(), 'msp-bench-')), 'bench.db');
+  const tempRoot = mkdtempSync(join(tmpdir(), 'msp-bench-'));
+  const dbPath = join(tempRoot, 'bench.db');
 
-  let buildTitle, buildSec, searchFn, db;
+  let db;
+  let implIndex;
+  try {
+  let buildTitle, buildSec, searchFn;
   if (IMPL) {
     const createSearchIndex = await loadImpl(IMPL);
     const idx = createSearchIndex({ dbPath });
+    implIndex = idx;
     const t0 = performance.now();
     const records = rows.map((r) => ({ ...r, anchorKey: r.anchorKey }));
     await idx.upsertRecords(records);
@@ -222,7 +234,11 @@ async function main() {
     searchFn = (q) => referenceSearchSql(db, q);
   }
 
-  const dbSizeMb = db ? statSync(dbPath).size / 1048576 : 0;
+  let dbBytes = 0;
+  for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    try { dbBytes += statSync(file).size; } catch { /* absent */ }
+  }
+  const dbSizeMb = dbBytes / 1048576;
   const perRow = rows.length === 0 ? 0 : (buildSec * 1000) / rows.length;
   console.log(`建库：${buildSec.toFixed(2)}s（${buildTitle}；${perRow.toFixed(3)} ms/行；db ${dbSizeMb.toFixed(1)} MB）`);
 
@@ -287,7 +303,11 @@ async function main() {
     (buildSec * mult < 60 && table.reduce((a, r) => Math.max(a, r.p95), 0) * mult < 300 ? ' ✅ 达标' : ' ⚠️ 未达标'));
   console.log(`\n抽样正确性：未命中 ${totalMiss}/${QUERIES * groups.length}（<2% 为合理，受合成数据影响）`);
 
-  try { db?.close(); } catch { /* ignore */ }
+  } finally {
+    try { implIndex?.close(); } catch { /* ignore */ }
+    try { db?.close(); } catch { /* ignore */ }
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

@@ -98,11 +98,18 @@ export interface SearchIndex {
   search(query: string, options?: { limit?: number; surface?: 'current' | 'shadowed' | 'log-only' | 'all' }):
     { ok: boolean; hits: SearchHit[]; truncated: boolean };
   close(): void;
+  sessionState(sessionId: string): SessionStateRow | undefined;
+  markSessionDirty(sessionId: string): void;
+  clearSessionDirty(sessionId: string): void;
+  advanceSessionWatermark(sessionId: string, maxSeq: number): void;
+  listSessionIds(): string[];
 }
 ```
 
 关键语义（测试即验收）：
 - upsert 以 `(sessionId, seq)` 幂等；新增 seq 不重复计数。
+- 低于当前 max_seq 的乱序补写若原键不存在，仍必须正确增加 docs；批次失败不得让内存计数镜像与 SQLite 漂移。
+- 空/纯结构会话也保留 `session_state`；`advanceSessionWatermark` 可在无可索引文本时推进原始事件水印。
 - `rebuildSessionIds` 指定整会话重建：**丢弃该会话 surface==='shadowed' 的记录**（压缩替换），保留 current/log-only。**首次全量建库（filterEvents 全量记录）同样应以 rebuildSessionIds 传入**（与增量压缩路径一致）。
 - `:memory:` 与文件路径都支持；close 后重开同一路径数据仍在（WAL 持久化）。
 - role 映射（B6 定案）：user/message→user、assistant/message→assistant、tool/call|tool/result→tool，**其余 → 'other'**（client-eng t7 §6 复核确认；客户端 roleOf 亦重推导为 'other'）。

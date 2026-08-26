@@ -27,13 +27,15 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createSearchIndex } from './indexer.ts'
-import { anchorKeyFor, extractSessionEventText } from './extract.ts'
+import { anchorKeyFor, buildIndexRecordsFromEvents, extractSessionEventText } from './extract.ts'
 import {
   DEFAULT_REINDEX_CONCURRENCY,
   DEFAULT_SEARCH_LIMIT,
+  MAX_INDEX_TEXT_CHARS,
   MAX_REINDEX_CONCURRENCY,
+  MAX_QUERY_CHARS,
   MAX_SEARCH_LIMIT,
-  isCompactionCheckpoint,
+  requiresSurfaceRebuild,
   type IndexRecord,
   type SearchHit,
   type SearchIndex,
@@ -55,6 +57,9 @@ const RECONCILE_INTERVAL_MS = 5 * 60_000
 const SERVICE_PROBE_INTERVAL_MS = 30_000
 const DEBOUNCE_MS = 300
 const RECONCILE_BATCH = 20
+const MAX_PENDING_RECORDS_PER_SESSION = 5_000
+const MAX_PENDING_TEXT_CHARS_PER_SESSION = 8_000_000
+const TITLE_LOOKUP_TIMEOUT_MS = 1_500
 
 /** H3：重建并发度（env 可配；默认 4，clamp 1..8）。 */
 export function reindexConcurrency(): number {
@@ -70,6 +75,12 @@ interface RebuildDoc {
   time: number
   surface: Surface
   text: string
+}
+
+interface PendingBatch {
+  records: IndexRecord[]
+  maxSeq: number
+  textChars: number
 }
 
 // ---------------------------------------------------------------------------
@@ -115,14 +126,26 @@ export function applyTitleObservations(hits: SearchHit[], observations: unknown[
 export async function upgradeTitlesWith(
   hits: SearchHit[],
   readTitleSnapshots: (ids: string[]) => Promise<unknown[]>,
+  timeoutMs = TITLE_LOOKUP_TIMEOUT_MS,
 ): Promise<void> {
   if (hits.length === 0 || typeof readTitleSnapshots !== 'function') return
   const ids = [...new Set(hits.map((hit) => hit.sessionId))]
+  const deadline = Number.isFinite(timeoutMs) ? Math.min(10_000, Math.max(1, timeoutMs)) : TITLE_LOOKUP_TIMEOUT_MS
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const observations = await readTitleSnapshots(ids)
+    // Titles are decorative. A stuck title service must never hold the search
+    // RPC open indefinitely; late completion is safely ignored.
+    const observations = await Promise.race([
+      readTitleSnapshots(ids),
+      new Promise<unknown[]>((resolve) => {
+        timer = setTimeout(() => resolve([]), deadline)
+      }),
+    ])
     applyTitleObservations(hits, observations)
   } catch {
     /* 标题升级失败不致命：保留回退 */
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -135,10 +158,17 @@ class MemorySearchRemoteService extends TypertRemoteService {
 
   private readonly index: SearchIndex
   private building = false
+  private rebuildingAll = false
+  private reconciling = false
   private started = false
+  /** 防止 constructor 与 30s 探针重叠进入 startup。 */
+  private starting = false
   private readonly dirtySessions = new Set<string>()
-  /** sessionId → 待写增量事件（debounce 后批量落库） */
-  private readonly pendingEvents = new Map<string, SessionEvent[]>()
+  /** 重建期间被 disposed 的会话：upsert 前再检查，避免删后写回。 */
+  private readonly disposedSessions = new Set<string>()
+  /** sessionId → 已抽取、已限长的增量记录与原始 seq 水印。避免在 debounce
+   * 期间保留可能很大的完整事件对象。 */
+  private readonly pendingEvents = new Map<string, PendingBatch>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
 
@@ -185,8 +215,10 @@ class MemorySearchRemoteService extends TypertRemoteService {
 
       try {
         disposers.push(
-          subscribe('session/created', () => {
-            /* 占位：reconcile 处理新会话 */
+          subscribe('session/created', (session: unknown) => {
+            const sessionId =
+              session !== null && typeof session === 'object' ? (session as { id?: string }).id : undefined
+            if (typeof sessionId === 'string') this.disposedSessions.delete(sessionId)
           }),
         )
       } catch {
@@ -194,13 +226,13 @@ class MemorySearchRemoteService extends TypertRemoteService {
       }
 
       const reconcileTimer = setInterval(() => {
-        void this.reconcile()
+        this.runBackground('reconcile', () => this.reconcile())
       }, RECONCILE_INTERVAL_MS)
       disposers.push(() => clearInterval(reconcileTimer))
 
       const probeTimer = setInterval(() => {
         if (this.servicesReady() && !this.started) {
-          void this.startup()
+          this.runBackground('startup probe', () => this.startup())
         }
       }, SERVICE_PROBE_INTERVAL_MS)
       disposers.push(() => clearInterval(probeTimer))
@@ -222,7 +254,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
       })
 
       if (this.servicesReady() && !this.started) {
-        void this.startup()
+        this.runBackground('startup', () => this.startup())
       }
 
       return () => {
@@ -254,33 +286,43 @@ class MemorySearchRemoteService extends TypertRemoteService {
     return this.queryService() !== undefined && this.persistenceService() !== undefined
   }
 
+  /** Fire-and-forget work must still terminate its rejection chain. */
+  private runBackground(label: string, task: () => Promise<unknown>): void {
+    void task().catch((error) => {
+      console.warn(
+        `[memory-search] ${label} 后台任务失败: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    })
+  }
+
   // -------------------------------------------------------------------------
   // H2 启动模型：空库 → 全量重建；非空库 → 只 reconcile（断点续建/不重复已建）
   // -------------------------------------------------------------------------
   private async startup(): Promise<void> {
-    // Grok P3 修复：started 在启动真正开始后置位；失败复位，由探针/下轮重试，
-    // 避免 listSessions 一次失败后首建空窗钉死到 5 分钟 reconcile。
-    const status = this.index.status()
-    if (status.indexedDocs === 0 && status.indexedSessions === 0) {
-      try {
-        await this.rebuildAll()
-        this.started = true
-      } catch (error) {
-        this.started = false
-        console.warn(
-          `[memory-search] 首次全量重建失败（等待后续重试）: ${error instanceof Error ? error.message : String(error)}`,
-        )
+    if (this.starting || this.closed) return
+    this.starting = true
+    try {
+      const status = this.index.status()
+      if (status.indexedDocs === 0 && status.indexedSessions === 0) {
+        const ok = await this.rebuildAll()
+        this.started = ok
+        if (!ok) {
+          console.warn('[memory-search] 首次全量重建未完成（listSessions 失败或服务未就绪，等待探针重试）')
+        }
+      } else {
+        const ok = await this.reconcile()
+        this.started = ok
+        if (!ok) {
+          console.warn('[memory-search] reconcile 未完成（服务未就绪或 listSessions 失败，等待探针重试）')
+        }
       }
-    } else {
-      this.started = true
-      try {
-        await this.reconcile()
-      } catch (error) {
-        this.started = false
-        console.warn(
-          `[memory-search] reconcile 失败（等待后续重试）: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      }
+    } catch (error) {
+      this.started = false
+      console.warn(
+        `[memory-search] startup 失败（等待后续重试）: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    } finally {
+      this.starting = false
     }
   }
 
@@ -324,72 +366,143 @@ class MemorySearchRemoteService extends TypertRemoteService {
     return []
   }
 
-  private async rebuildSession(sessionId: string): Promise<void> {
-    if (this.rebuildingSessions.has(sessionId)) return
+  private retainDirty(sessionId: string): void {
+    if (this.closed || this.disposedSessions.has(sessionId)) return
+    this.dirtySessions.add(sessionId)
+    try {
+      this.index.markSessionDirty(sessionId)
+    } catch (error) {
+      console.warn(
+        `[memory-search] ${sessionId} dirty 标记持久化失败: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  /**
+   * Fast rebuild: one persistence read (readFrom / readSession).
+   * filterEvents is a second load of the same session and queues on the same
+   * per-id chain, so it is used only when the raw log contains a compaction
+   * rewrite (we need its surface fold to drop shadowed rows).
+   */
+  private async collectRebuildRecords(sessionId: string): Promise<{ records: IndexRecord[]; maxSeq: number } | null> {
+    const rawEvents = await this.loadRawEvents(sessionId)
+    if (this.disposedSessions.has(sessionId) || this.closed) {
+      return { records: [], maxSeq: -1 }
+    }
+    let maxSeq = -1
+    for (const event of rawEvents) {
+      if (Number.isSafeInteger(event.seq)) maxSeq = Math.max(maxSeq, event.seq!)
+    }
+    const compacted = rawEvents.some((event) => requiresSurfaceRebuild(event))
+    if (rawEvents.length > 0 && !compacted) {
+      const records = buildIndexRecordsFromEvents(sessionId, rawEvents)
+      for (const record of records) maxSeq = Math.max(maxSeq, record.seq)
+      return { records, maxSeq }
+    }
+    const sessionQuery = this.queryService()
+    if (sessionQuery === undefined) {
+      this.retainDirty(sessionId)
+      return null
+    }
+    let docs: RebuildDoc[] = []
+    try {
+      const result = await sessionQuery.filterEvents(sessionId, [])
+      if (!Array.isArray(result)) throw new TypeError('filterEvents returned a non-array payload')
+      docs = result as RebuildDoc[]
+    } catch (error) {
+      this.retainDirty(sessionId)
+      console.warn(
+        `[memory-search] filterEvents(${sessionId}) 失败: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return null
+    }
+    const anchorBySeq = new Map<number, string | null>()
+    for (const event of rawEvents) {
+      if (event === null || typeof event !== 'object') continue
+      if (typeof event.seq !== 'number') continue
+      anchorBySeq.set(event.seq, anchorKeyFor(event))
+    }
+    const records: IndexRecord[] = docs.map((doc) => ({
+      sessionId,
+      seq: doc.seq,
+      type: doc.type,
+      time: doc.time,
+      surface: doc.surface,
+      text: doc.text,
+      anchorKey: anchorBySeq.get(doc.seq) ?? null,
+    }))
+    for (const doc of docs) {
+      if (Number.isSafeInteger(doc.seq)) maxSeq = Math.max(maxSeq, doc.seq)
+    }
+    return { records, maxSeq }
+  }
+
+  private async rebuildSession(sessionId: string): Promise<boolean> {
+    if (this.rebuildingSessions.has(sessionId)) return false
+    if (this.disposedSessions.has(sessionId)) return true
+    if (this.closed) return false
     this.rebuildingSessions.add(sessionId)
     try {
-      // Grok P1 修复：重建期间再次压缩/剪裁产生的 dirty 不可被本遍吞掉——
-      // 每遍结束前复查 dirty，仍脏则再跑（上限 3 遍防死循环，超限留脏给 reconcile）。
+      // 每遍开始先清掉「触发本遍」的 dirty；若 await 期间又 compact/prune，
+      // dirtySessions 会被重新 add，结束时 stillDirty → 再跑（上限 3 遍）。
       for (let pass = 0; pass < 3; pass++) {
-        const sessionQuery = this.queryService()
-        if (sessionQuery === undefined) return
-        let docs: RebuildDoc[] = []
-        try {
-          docs = (await sessionQuery.filterEvents(sessionId, [])) as RebuildDoc[]
-        } catch (error) {
-          console.warn(
-            `[memory-search] filterEvents(${sessionId}) 失败: ${error instanceof Error ? error.message : String(error)}`,
-          )
-          return
-        }
-        const anchorBySeq = new Map<number, string | null>()
-        const rawEvents = await this.loadRawEvents(sessionId)
-        for (const event of rawEvents) {
-          if (event === null || typeof event !== 'object') continue
-          if (typeof event.seq !== 'number') continue
-          anchorBySeq.set(event.seq, anchorKeyFor(event))
-        }
-        const records: IndexRecord[] = docs.map((doc) => ({
-          sessionId,
-          seq: doc.seq,
-          type: doc.type,
-          time: doc.time,
-          surface: doc.surface,
-          text: doc.text,
-          anchorKey: anchorBySeq.get(doc.seq) ?? null,
-        }))
+        this.dirtySessions.delete(sessionId)
+        if (this.disposedSessions.has(sessionId)) return true
+        if (this.closed) return false
+        const collected = await this.collectRebuildRecords(sessionId)
+        if (collected === null) return false
+        if (this.disposedSessions.has(sessionId)) return true
+        if (this.closed) return false
+        const { records, maxSeq } = collected
         await this.index.upsertRecords(records, [sessionId])
-        const stillDirty =
-          this.dirtySessions.has(sessionId) ||
-          (typeof this.index.sessionState === 'function' &&
-            this.index.sessionState(sessionId)?.dirty === 1)
+        if (this.disposedSessions.has(sessionId)) {
+          // Handles asynchronous SearchIndex implementations too: disposal
+          // may have happened after the delete but before the upsert resolved.
+          try { this.index.removeSession(sessionId) } catch { /* next reconcile removes the orphan */ }
+          return true
+        }
+        if (this.closed) return false
+        this.index.advanceSessionWatermark(sessionId, maxSeq)
+        const stillDirty = this.dirtySessions.has(sessionId)
         if (!stillDirty) {
           this.index.clearSessionDirty(sessionId)
-          this.dirtySessions.delete(sessionId)
-          return
+          return true
         }
+        this.index.markSessionDirty(sessionId)
         console.warn(`[memory-search] ${sessionId} 重建完成但期间再次变脏，重跑第 ${pass + 2} 遍`)
       }
+      this.retainDirty(sessionId)
       console.warn(`[memory-search] ${sessionId} 连续 3 遍重建仍未收敛，保留 dirty 交 reconcile 处理`)
+      return false
+    } catch (error) {
+      this.retainDirty(sessionId)
+      console.warn(
+        `[memory-search] rebuildSession(${sessionId}) 失败（保留状态供后续重试）: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      )
+      return false
     } finally {
       this.rebuildingSessions.delete(sessionId)
+      if (!this.closed && !this.disposedSessions.has(sessionId)) this.flushPending()
     }
   }
 
   // -------------------------------------------------------------------------
-  // H3：并发构建池（ARCHITECTURE §8：读取路径实测 109 会话/49,595 文档串行
-  // 288s · 172 docs/s，必须按会话粒度并行；并发度 env 可配，默认 4，范围 1..8）
+  // H3：并发构建池（默认 8，范围 1..16）。filterEvents 会对同一 session id
+  // 再走一遍 persistence 队列，所以热路径只 readFrom/readSession 一次。
   // -------------------------------------------------------------------------
   /**
    * 并发构建会话列表（每会话 filterEvents + 锚点读取 + 同事务 upsert）。
    * 期间 this.building=true：search 可查已索引部分并返回 partial:true，
    * 已建会话不重复读（断点续建依赖 session_state 行）。
-   * 单会话失败记录 warn 后跳过（无 state 行 → 下次 reconcile 续建）。
+   * 单会话失败记录 warn 并保留 dirty（下次 probe/reconcile 续建）。
    */
-  private async buildSessions(ids: string[]): Promise<void> {
-    if (ids.length === 0 || this.building || this.closed) return
+  private async buildSessions(ids: string[]): Promise<boolean> {
+    if (ids.length === 0) return true
+    if (this.building || this.closed) return false
     this.building = true
     let completed = 0
+    let failed = 0
     try {
       const CONCURRENCY = reindexConcurrency()
       let cursor = 0
@@ -399,42 +512,81 @@ class MemorySearchRemoteService extends TypertRemoteService {
           const slot = cursor++
           const sessionId = ids[slot]
           if (sessionId === undefined) return
-          // eslint-disable-next-line no-await-in-loop
-          await this.rebuildSession(sessionId)
+          try {
+            const ok = await this.rebuildSession(sessionId)
+            if (!ok) failed++
+          } catch (error) {
+            // rebuildSession is defensive, but keep the worker pool alive if a
+            // future implementation lets an unexpected rejection escape.
+            console.warn(
+              `[memory-search] ${sessionId} 重建任务异常: ${error instanceof Error ? error.message : String(error)}`,
+            )
+            failed++
+          }
           completed++
           if (completed % 10 === 0) {
             console.log(`[memory-search] 构建进度: ${completed}/${ids.length} 个会话`)
           }
+          await new Promise<void>((resolve) => { setImmediate(resolve) })
         }
       }
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => worker()))
+      return failed === 0 && !this.closed
     } finally {
       this.building = false
     }
   }
 
-  private async rebuildAll(): Promise<void> {
-    if (this.building) return
-    const sessionQuery = this.queryService()
-    if (sessionQuery === undefined) return
-    let sessions: Array<{ id?: string; header?: { id?: string } }> = []
+  /** @returns false 当 listSessions 失败或服务未就绪（startup 据此不把 started 钉死）。 */
+  private async rebuildAll(): Promise<boolean> {
+    if (this.building || this.rebuildingAll || this.closed) return false
+    this.rebuildingAll = true
     try {
-      sessions = (await sessionQuery.listSessions()) as Array<{ id?: string; header?: { id?: string } }>
-    } catch (error) {
-      console.warn(`[memory-search] listSessions 失败: ${error instanceof Error ? error.message : String(error)}`)
-      return
+      const sessionQuery = this.queryService()
+      if (sessionQuery === undefined) return false
+      let sessions: Array<{ id?: string; header?: { id?: string } }> = []
+      try {
+        const result = await sessionQuery.listSessions()
+        if (!Array.isArray(result)) throw new TypeError('listSessions returned a non-array payload')
+        sessions = result
+      } catch (error) {
+        console.warn(`[memory-search] listSessions 失败: ${error instanceof Error ? error.message : String(error)}`)
+        return false
+      }
+      const ids = [...new Set(sessions
+        .map((record) => record.header?.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0))]
+      const sourceIds = new Set(ids)
+      let consistent = true
+      // Manual full reindex is authoritative too: remove sessions no longer
+      // present at the source, including the valid empty-source case.
+      for (const indexedId of this.index.listSessionIds()) {
+        if (sourceIds.has(indexedId)) continue
+        try {
+          this.index.removeSession(indexedId)
+        } catch (error) {
+          consistent = false
+          console.warn(
+            `[memory-search] 删除孤儿会话 ${indexedId} 失败: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+      for (const id of ids) this.disposedSessions.delete(id)
+      if (ids.length === 0) return consistent
+      console.log(
+        `[memory-search] 开始全量索引: ${ids.length} 个会话，并发 ${reindexConcurrency()}` +
+          '（平台读取路径实测 109 会话/49,595 文档串行 288s，并行+断点续建后分钟级）',
+      )
+      const built = await this.buildSessions(ids)
+      const status = this.index.status()
+      console.log(
+        `[memory-search] 全量索引${built && consistent ? '完成' : '部分完成'}: ` +
+          `${status.indexedDocs} 条文档 / ${status.indexedSessions} 个会话`,
+      )
+      return built && consistent
+    } finally {
+      this.rebuildingAll = false
     }
-    const ids = sessions
-      .map((record) => record.header?.id)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0)
-    if (ids.length === 0) return
-    console.log(
-      `[memory-search] 开始全量索引: ${ids.length} 个会话，并发 ${reindexConcurrency()}` +
-        '（平台读取路径实测 109 会话/49,595 文档串行 288s，并行+断点续建后分钟级）',
-    )
-    await this.buildSessions(ids)
-    const status = this.index.status()
-    console.log(`[memory-search] 全量索引完成: ${status.indexedDocs} 条文档 / ${status.indexedSessions} 个会话`)
   }
 
   // -------------------------------------------------------------------------
@@ -444,16 +596,49 @@ class MemorySearchRemoteService extends TypertRemoteService {
     // 表面替换事件：① 压缩检查点（user/message+source.plugin='compact'）；
     // ② tool-result 裁剪（compaction/prune + 随后的替换 tool/result）。
     // 两者都会把旧节点置为 shadowed，必须整会话重建刷新 surface 分类。
-    if (isCompactionCheckpoint(event) || event.type === 'compaction/prune') {
-      // H2：脏标记持久化（重启后 reconcile 仍会重建该会话）
+    if (requiresSurfaceRebuild(event)) {
+      // 丢掉压缩前的 pending，避免重建提交后再按 current 写回被 shadow 的旧事件。
+      this.pendingEvents.delete(sessionId)
+      this.disposedSessions.delete(sessionId)
       this.index.markSessionDirty(sessionId)
       this.dirtySessions.add(sessionId)
-      void this.rebuildSession(sessionId)
+      this.runBackground(`rebuildSession(${sessionId})`, () => this.rebuildSession(sessionId))
       return
     }
-    const bucket = this.pendingEvents.get(sessionId)
-    if (bucket === undefined) this.pendingEvents.set(sessionId, [event])
-    else bucket.push(event)
+    this.disposedSessions.delete(sessionId)
+    if (!Number.isSafeInteger(event.seq) || event.seq! < 0) return
+    const seq = event.seq!
+    let bucket = this.pendingEvents.get(sessionId)
+    if (bucket === undefined) {
+      bucket = { records: [], maxSeq: seq, textChars: 0 }
+      this.pendingEvents.set(sessionId, bucket)
+    } else {
+      bucket.maxSeq = Math.max(bucket.maxSeq, seq)
+    }
+    const text = extractSessionEventText(event)
+    if (text.length > 0) {
+      const boundedText = text.length > MAX_INDEX_TEXT_CHARS ? text.slice(0, MAX_INDEX_TEXT_CHARS) : text
+      bucket.records.push({
+        sessionId,
+        seq,
+        type: event.type,
+        time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now(),
+        surface: 'current',
+        text: boundedText,
+        anchorKey: anchorKeyFor(event),
+      })
+      bucket.textChars += boundedText.length
+    }
+    if (
+      bucket.records.length > MAX_PENDING_RECORDS_PER_SESSION ||
+      bucket.textChars > MAX_PENDING_TEXT_CHARS_PER_SESSION
+    ) {
+      this.pendingEvents.delete(sessionId)
+      this.index.markSessionDirty(sessionId)
+      this.dirtySessions.add(sessionId)
+      this.runBackground(`rebuildSession(${sessionId})`, () => this.rebuildSession(sessionId))
+      return
+    }
     if (this.flushTimer === null) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null
@@ -464,36 +649,27 @@ class MemorySearchRemoteService extends TypertRemoteService {
 
   private flushPending(): void {
     if (this.closed) return
-    for (const [sessionId, events] of this.pendingEvents) {
+    for (const [sessionId, batch] of this.pendingEvents) {
+      // 重建中的会话先留在队列：deleteAll 会抹掉这期间 flush 的增量。
+      if (this.rebuildingSessions.has(sessionId)) continue
       this.pendingEvents.delete(sessionId)
-      const records: IndexRecord[] = []
-      for (const event of events) {
-        const text = extractSessionEventText(event)
-        if (text.length === 0) continue
-        if (typeof event.seq !== 'number') continue
-        records.push({
-          sessionId,
-          seq: event.seq,
-          type: event.type,
-          time: typeof event.time === 'number' ? event.time : Date.now(),
-          surface: 'current',
-          text,
-          anchorKey: anchorKeyFor(event),
-        })
-      }
-      if (records.length > 0) {
-        try {
-          this.index.upsertRecords(records)
-        } catch (error) {
-          console.warn(
-            `[memory-search] 增量写入失败(${sessionId}): ${error instanceof Error ? error.message : String(error)}`,
-          )
-        }
+      try {
+        if (batch.records.length > 0) this.index.upsertRecords(batch.records)
+        this.index.advanceSessionWatermark(sessionId, batch.maxSeq)
+      } catch (error) {
+        this.index.markSessionDirty(sessionId)
+        this.dirtySessions.add(sessionId)
+        this.runBackground(`rebuildSession(${sessionId})`, () => this.rebuildSession(sessionId))
+        console.warn(
+          `[memory-search] 增量写入失败(${sessionId})，已转整会话重建: ` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        )
       }
     }
   }
 
   private onSessionDisposed(sessionId: string): void {
+    this.disposedSessions.add(sessionId)
     this.dirtySessions.delete(sessionId)
     this.pendingEvents.delete(sessionId)
     try {
@@ -517,87 +693,121 @@ class MemorySearchRemoteService extends TypertRemoteService {
   // -------------------------------------------------------------------------
   // H2 reconcile：① 新会话补索引 ② max_seq 缺口 readFrom(max_seq+1) 补齐 ③ 孤儿删除
   // -------------------------------------------------------------------------
-  private async reconcile(): Promise<void> {
-    const sessionQuery = this.queryService()
-    const persistence = this.persistenceService()
-    if (sessionQuery === undefined || persistence === undefined) return
-    let source: Array<{ id?: string; header?: { id?: string } }> = []
+  private async reconcile(): Promise<boolean> {
+    if (this.reconciling || this.rebuildingAll) return this.started
+    this.reconciling = true
     try {
-      source = (await sessionQuery.listSessions()) as Array<{ id?: string; header?: { id?: string } }>
-    } catch {
-      return
-    }
-    const sourceIds = new Set(
-      source
-        .map((record) => record.header?.id)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0),
-    )
-
-    // ③ 孤儿删除：DB 有而源列表无
-    for (const indexedId of this.index.listSessionIds()) {
-      if (!sourceIds.has(indexedId)) {
-        try {
-          this.index.removeSession(indexedId)
-        } catch {
-          /* 幂等 */
-        }
-      }
-    }
-
-    // 断点续建主路径（① + dirty）：未索引（无 state 行）与 dirty（压缩/裁剪替换）
-    // 会话并发池整会话重建——不受 RECONCILE_BATCH 限制（那是稳态增量巡检的
-    // 每周期配额）；中断/重启后剩余会话在此继续，已建会话不重读。
-    const needsBuild: string[] = []
-    const remaining: string[] = []
-    for (const sessionId of sourceIds) {
-      const row = this.index.sessionState(sessionId)
-      if (row === undefined || row.dirty === 1) needsBuild.push(sessionId)
-      else remaining.push(sessionId)
-    }
-    if (needsBuild.length > 0) {
-      console.log(`[memory-search] 续建 ${needsBuild.length} 个会话（并发 ${reindexConcurrency()}）`)
-      await this.buildSessions(needsBuild)
-    }
-
-    // ② max_seq 缺口补齐（L4：readFrom(max_seq+1)；每周期上限 RECONCILE_BATCH，串行廉价后缀读）
-    let scanned = 0
-    for (const sessionId of remaining) {
-      if (scanned >= RECONCILE_BATCH) break
-      scanned++
-      const row = this.index.sessionState(sessionId)
-      if (row === undefined) continue
-      let events: SessionEvent[] = []
+      const sessionQuery = this.queryService()
+      const persistence = this.persistenceService()
+      if (sessionQuery === undefined || persistence === undefined || this.closed) return false
+      let source: Array<{ id?: string; header?: { id?: string } }> = []
       try {
-        const result = await persistence.readFrom(sessionId, row.maxSeq + 1)
-        events = result?.events ?? []
+        const result = await sessionQuery.listSessions()
+        if (!Array.isArray(result)) return false
+        source = result
       } catch {
-        continue
+        return false
       }
-      if (events.length > 0) {
-        const records: IndexRecord[] = []
-        for (const event of events) {
-          if (event === null || typeof event !== 'object') continue
-          if (typeof event.seq !== 'number') continue
-          const text = extractSessionEventText(event)
-          if (text.length === 0) continue
-          records.push({
-            sessionId,
-            seq: event.seq,
-            type: event.type,
-            time: typeof event.time === 'number' ? event.time : Date.now(),
-            surface: 'current',
-            text,
-            anchorKey: anchorKeyFor(event),
-          })
-        }
-        if (records.length > 0) {
+      const sourceIds = new Set(
+        source
+          .map((record) => record.header?.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      )
+      let complete = true
+
+      // ③ 孤儿删除：DB 有而源列表无
+      for (const indexedId of this.index.listSessionIds()) {
+        if (!sourceIds.has(indexedId)) {
           try {
-            this.index.upsertRecords(records)
+            this.index.removeSession(indexedId)
           } catch {
-            /* 下一周期重试 */
+            complete = false
           }
         }
       }
+
+      // 断点续建主路径（① + dirty）：未索引（无 state 行）与 dirty（压缩/裁剪替换）
+      // 会话并发池整会话重建——不受 RECONCILE_BATCH 限制（那是稳态增量巡检的
+      // 每周期配额）；中断/重启后剩余会话在此继续，已建会话不重读。
+      const needsBuild: string[] = []
+      const remaining: string[] = []
+      for (const sessionId of sourceIds) {
+        const row = this.index.sessionState(sessionId)
+        if (row === undefined || row.dirty === 1) needsBuild.push(sessionId)
+        else remaining.push(sessionId)
+      }
+      if (needsBuild.length > 0) {
+        console.log(`[memory-search] 续建 ${needsBuild.length} 个会话（并发 ${reindexConcurrency()}）`)
+        if (!(await this.buildSessions(needsBuild))) complete = false
+      }
+
+      // ② max_seq 缺口补齐（L4：readFrom(max_seq+1)；每周期上限 RECONCILE_BATCH，串行廉价后缀读）
+      let scanned = 0
+      for (const sessionId of remaining) {
+        if (this.closed) return false
+        if (scanned >= RECONCILE_BATCH) break
+        scanned++
+        const row = this.index.sessionState(sessionId)
+        if (row === undefined) continue
+        let events: SessionEvent[] = []
+        try {
+          const result = await persistence.readFrom(sessionId, row.maxSeq + 1)
+          if (!Array.isArray(result?.events)) {
+            complete = false
+            continue
+          }
+          events = result.events
+        } catch {
+          complete = false
+          continue
+        }
+        if (events.length > 0) {
+          if (events.some((event) => requiresSurfaceRebuild(event))) {
+            this.retainDirty(sessionId)
+            if (!(await this.rebuildSession(sessionId))) complete = false
+            continue
+          }
+          const records: IndexRecord[] = []
+          let maxRawSeq = row.maxSeq
+          for (const event of events) {
+            if (event === null || typeof event !== 'object') continue
+            if (!Number.isSafeInteger(event.seq) || event.seq! < 0) continue
+            maxRawSeq = Math.max(maxRawSeq, event.seq!)
+            const text = extractSessionEventText(event)
+            if (text.length === 0) continue
+            records.push({
+              sessionId,
+              seq: event.seq!,
+              type: event.type,
+              time: typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now(),
+              surface: 'current',
+              text,
+              anchorKey: anchorKeyFor(event),
+            })
+          }
+          let writeSucceeded = true
+          if (records.length > 0) {
+            try {
+              this.index.upsertRecords(records)
+            } catch {
+              writeSucceeded = false
+              complete = false
+              /* 下一周期重试 */
+            }
+          }
+          if (writeSucceeded) {
+            try {
+              this.index.advanceSessionWatermark(sessionId, maxRawSeq)
+            } catch {
+              complete = false
+              /* 下一周期重试 */
+            }
+          }
+        }
+      }
+      return complete
+    } finally {
+      this.reconciling = false
     }
   }
 
@@ -612,6 +822,15 @@ class MemorySearchRemoteService extends TypertRemoteService {
         ? Math.min(Math.floor(payload.limit), MAX_SEARCH_LIMIT)
         : DEFAULT_SEARCH_LIMIT
     try {
+      if (query.length > MAX_QUERY_CHARS) {
+        return {
+          ok: false,
+          error: { code: 'E_QUERY_TOO_LONG', message: `搜索词不能超过 ${MAX_QUERY_CHARS} 个字符` },
+          hits: [],
+          truncated: false,
+          partial: this.building || this.rebuildingAll,
+        }
+      }
       if (!this.servicesReady()) {
         return {
           ok: false,
@@ -625,7 +844,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
       if (result.ok && result.hits.length > 0) {
         await this.upgradeTitles(result.hits)
       }
-      return { ...result, partial: this.building }
+      return { ...result, partial: this.building || this.rebuildingAll }
     } catch (error) {
       return {
         ok: false,
@@ -648,7 +867,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
         ready: this.servicesReady(),
         indexedSessions: status.indexedSessions,
         indexedDocs: status.indexedDocs,
-        building: this.building || status.building,
+        building: this.building || this.rebuildingAll || status.building,
         degraded: status.degraded,
       }
     } catch (error) {
@@ -664,8 +883,14 @@ class MemorySearchRemoteService extends TypertRemoteService {
 
   async reindex(): Promise<unknown> {
     try {
-      if (this.building) return { ok: true, started: false }
-      void this.rebuildAll()
+      if (this.building || this.rebuildingAll) return { ok: true, started: false }
+      if (!this.servicesReady()) {
+        return {
+          ok: false,
+          error: { code: 'E_NOT_READY', message: '会话查询服务不可用' },
+        }
+      }
+      this.runBackground('manual reindex', () => this.rebuildAll())
       return { ok: true, started: true }
     } catch (error) {
       return {

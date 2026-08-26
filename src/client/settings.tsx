@@ -40,7 +40,7 @@ export function SearchSettings({ t, remote }: SettingsProps) {
     } catch (error) {
       setPhase({ kind: 'error', message: error instanceof Error ? error.message : String(error) })
     }
-  }, [])
+  }, [remote])
 
   useEffect(() => { void refresh() }, [refresh])
 

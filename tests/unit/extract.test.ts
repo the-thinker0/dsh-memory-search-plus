@@ -40,11 +40,12 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
     expect(typeof loaded.mod!.extractSessionEventText).toBe('function');
   });
 
-  describe('与 dsh extractSessionEventText 语义逐例一致', () => {
+  describe('抽取语义（ADR-12 v1 范围：仅 user/assistant 可见正文入索引）', () => {
     for (const c of cases) {
-      it(`${c.name} → ${JSON.stringify(c.expectedText)}`, () => {
+      const inScope = c.event.type === 'user/message' || c.event.type === 'assistant/message';
+      it(`${c.name} → ${inScope ? JSON.stringify(c.expectedText) : '""（v1 不索引运行痕迹）'}`, () => {
         const fn = loaded.mod!.extractSessionEventText as (e: any) => string;
-        expect(fn(c.event)).toBe(c.expectedText);
+        expect(fn(c.event)).toBe(inScope ? c.expectedText : '');
       });
     }
   });
@@ -93,6 +94,22 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
       expect(fn([' a ', '', 'b', '  ', ' c '])).toBe('a\nb\nc');
       expect(fn([])).toBe('');
       expect(fn(['', '   '])).toBe('');
+    });
+  });
+
+  it('buildIndexRecordsFromEvents 抽文本+锚点，跳过空文本', () => {
+    const fn = loaded.mod!.buildIndexRecordsFromEvents as (id: string, events: any[]) => any[];
+    const records = fn('ses-1', [
+      { type: 'user/message', seq: 0, time: 10, data: { id: 'abc', content: [{ type: 'text', text: '你好' }] } },
+      { type: 'turn/end', seq: 1, time: 11, data: { reason: { kind: 'completed' } } },
+    ]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      sessionId: 'ses-1',
+      seq: 0,
+      text: '你好',
+      surface: 'current',
+      anchorKey: '13:input-messageabc',
     });
   });
 });

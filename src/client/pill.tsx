@@ -45,20 +45,21 @@ export function SearchPill({ wide, t }: PillProps) {
   useLayoutEffect(() => {
     const container = containerRef.current
     const region = document.querySelector(WORKSPACES_ANCHOR)
+    const regionArea = region instanceof HTMLElement ? region.parentElement : null
     const regionRoot = region === null ? null : region.firstElementChild
     const rootWidth = regionRoot instanceof HTMLElement ? regionRoot.getBoundingClientRect().width : 0
-    const shouldPlace = wide && region !== null && regionRoot !== null && rootWidth > 120
+    const shouldPlace = wide && regionArea !== null && regionRoot !== null && rootWidth > 120
 
-    if (shouldPlace) {
-      if (container !== null && container.isConnected) return
-      // Container missing or orphaned (parent subtree re-created): (re)create.
+    if (shouldPlace && regionArea !== null) {
+      const anchored =
+        container !== null && container.isConnected && container.nextElementSibling === regionArea
+      if (anchored) return
       if (container !== null) container.remove()
       const fresh = document.createElement('div')
       fresh.className = 'msp-pill-anchor'
-      // Plain-DOM sibling BEFORE the workspaces outlet — between the shell's
-      // New Session row and the workspace header row (VISUAL-DIAGNOSIS §3-a);
-      // the stable static sibling layer of the sidebar inner root.
-      region.insertAdjacentElement('beforebegin', fresh)
+      // Sibling of the workspaces region (same column as 「新会话」), not inside
+      // the regionArea's negative-margin box — that box is wider/asymmetric.
+      regionArea.insertAdjacentElement('beforebegin', fresh)
       containerRef.current = fresh
       setPlaced(true)
       return
