@@ -13,7 +13,7 @@ This repository is tagged with the [`dsh-plugin`](https://github.com/topics/dsh-
 - **Adaptive two-stage search.** Recall starts at 128 candidates, expands only as needed, stops at 2,048 candidates or its time budget, then performs literal verification and highlighting. Responses default to 100 and cap at 200 hits instead of sending thousands of rows to the UI.
 - **Precise message targeting.** Results are grouped by session and time-descending; clicking a hit loads older history as needed, scrolls to the exact message and highlights it.
 - **ChatGPT/VSCode-style UI.** A "find in conversations" pill in the wide sidebar opens a floating results panel with role filters (All / User / Agent / Tool). Open it with the pill or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>.
-- **Incremental indexing.** New events are appended to the index as they arrive; compaction checkpoints rebuild only their session; removed sessions are deleted. Settings shows rebuild progress. A startup and every-5-minute background reconcile keeps the index consistent. Branch/fork conversations are indexed; true subagent sessions (`origin=subagent`) are not.
+- **Incremental indexing.** New events are appended to the index as they arrive; surface replacements (compaction checkpoints, tool-result pruning) rebuild only their session; removed sessions are deleted. Settings shows rebuild progress. A startup and every-5-minute background reconcile keeps the index consistent. Branch/fork conversations are indexed; true subagent sessions (`origin=subagent`) are not.
 - **Compact and bounded.** Schema v3 uses contentless FTS (no duplicated document copy inside FTS), `detail=none`, and a separate document table. User/Agent messages index up to 8 Ki characters; tool output indexes a balanced 4 Ki head/tail preview and is labelled as such in results.
 - **Runs fully locally.** By default the WAL database lives at `${DSH_HOME}/storages/memory-search/index.db`. Settings can point it at another directory or `.db` file; `DSH_MEMORY_SEARCH_DB` does the same without the UI. Default logical budget is 1 GiB. At the budget only the oldest derived rows are evicted—never source conversations. Settings reports disk use, coverage start, and eviction count. No network calls or telemetry are used.
 
@@ -39,7 +39,7 @@ The index is a derivative cache. Eviction never modifies DSH session files; a ma
 
 ## Install
 
-Requirements: DeepSeek Harness `0.1.1-rc.2` or later and its supported Node.js version (`^22.19 || >=24`).
+Requirements: DeepSeek Harness `0.2.2-rc.5` or later and its supported Node.js version (`^22.19 || >=24`). DSH session format v4 is required.
 
 Install the plugin into the Web profile, then restart Web (or your existing `dsh-tunnel` / gateway process, so the Host half reloads):
 
@@ -57,6 +57,19 @@ dsh plugin --profile web add ./
 The repository commits the required `lib/` artifacts, so these installs do not ask pnpm to run a package build script.
 
 Open the actual URL printed after `dsh web:` in the startup output (default `http://127.0.0.1:3080`).
+
+### Upgrading from 1.x
+
+Version 2.0.0 is the DeepSeek Harness 0.2.2 adaptation (session format v4). The index schema is unchanged (`SCHEMA_VERSION` 3), so an existing `index.db` keeps working; 1.x-built indexes do not need a rebuild.
+
+Breaking changes that matter for embedders and forks:
+
+- **Session persistence is handle-based.** `ctx.sessionPersistence.readFrom(id, fromSeq)` was removed; the plugin now opens a read handle (`open(id, 'read')` → `handle.read(fromSeq)` → `handle.close()`).
+- **Surface metadata moved.** Compaction and tool-result pruning are expressed as a message event carrying `surfaceOp: { op: 'replace', startSeq, endSeq }`; the retired `compaction/prune` vocabulary and the `plugin=compact` source no longer appear. A whole-session rebuild is triggered by any `replace` operation.
+- **Compaction checkpoints carry `source.kind = 'compact-checkpoint'`**, so they are excluded from the human-message index like any other injected context.
+- **Client half no longer depends on `@deepseek-ai/dsh-client-runtime`** (removed upstream). It injects `@deepseek-ai/dsh-api-remotes`, `@deepseek-ai/dsh-api-session-controller`, `@deepseek-ai/dsh-client-locale`, `@deepseek-ai/dsh-client-ui-renderer` and `@deepseek-ai/dsh-client-ui-workspace` instead.
+- **Session selection moved to the workspace view owner.** `ctx.sessions.open()` / `openSubagent()` are gone; jumps call `ctx.uiWorkspace.openSession(target)` with `SessionTarget = SessionId | SubagentAddress`.
+- **Client Session snapshots no longer expose `chat.nodes`.** Jump targeting pages `session.loadOlder()` until the anchored row is rendered, and matches rows by `data-chat-node-key` / `data-chat-anchor-key` / `data-chat-call-id` (tool rows advertise `call:<callId>` while the indexed anchor key stays `9:tool-call<callId>`).
 
 ### Updates
 
@@ -105,7 +118,7 @@ Everything is local: session events are read from local DSH storage into a bound
 
 ## Status
 
-**v1.0.0.** This is a community project, not an official DeepSeek release. Current compatibility target: DeepSeek Harness `0.1.1-rc.2`.
+**v2.0.0.** This is a community project, not an official DeepSeek release. Current compatibility target: DeepSeek Harness `0.2.2-rc.5` (session format v4).
 
 ## Feedback
 

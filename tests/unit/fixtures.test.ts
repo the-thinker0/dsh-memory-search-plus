@@ -115,12 +115,15 @@ describe('fixtures/session-compaction.json', () => {
   const session = fx('session-compaction.json');
   assertSessionShape(session);
 
-  it('存在压缩检查点（user/message + source.plugin=compact）', () => {
+  it('存在压缩检查点（v4：compact-checkpoint source + surface replace）', () => {
     const cp = session.events.find(
-      (e: any) => e.type === 'user/message' && e.data?.source?.kind === 'plugin' && e.data?.source?.plugin === 'compact',
+      (e: any) => e.type === 'user/message' && e.data?.source?.kind === 'compact-checkpoint',
     );
     expect(cp).toBeDefined();
+    expect(cp.data.source.compactionId).toBeTruthy();
     expect(cp.surfaceOp).toMatchObject({ op: 'replace' });
+    expect(Number.isSafeInteger(cp.surfaceOp.startSeq)).toBe(true);
+    expect(Number.isSafeInteger(cp.surfaceOp.endSeq)).toBe(true);
   });
 
   it('surface 期望：替换后旧节点 shadowed、检查点与后续 current', () => {

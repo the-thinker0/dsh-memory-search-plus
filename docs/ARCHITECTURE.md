@@ -10,6 +10,22 @@
 
 非目标：云同步、遥测、向量语义检索、修改原始会话、持久化会话标题。
 
+### DSH 0.2.2（会话格式 v4）适配层
+
+v2.0.0 起插件只面向 DSH 0.2.2-rc.5+。索引 schema（v3）不变，变化都在「从 dsh 读什么、以什么形状读」：
+
+| 关注点 | v1.0.0（DSH ≤0.1.x） | v2.0.0（DSH 0.2.2） |
+|---|---|---|
+| 持久化读 | `sessionPersistence.readFrom(id, fromSeq)` | `open(id,'read')` → `handle.read(fromSeq)` → `handle.close()`（句柄必须释放） |
+| 表面元数据 | `surfaceOp: 'append' | { start, end }` | `surfaceOp: 'append' | { op:'replace', startSeq, endSeq }` |
+| 压缩表达 | `compaction/prune` 事件 / `user+plugin=compact` 检查点 | 任意消息事件的 `{ op:'replace', startSeq, endSeq }`；检查点 source 为 `kind:'compact-checkpoint'` |
+| 重建触发 | 压缩谓词 | 任何 `surfaceOp.op === 'replace'` |
+| 会话清单 | `listSessions()` 扁平记录 | `SessionRecord { header: SessionHeader, live, persisted }`（`header.origin==='subagent'` 才跳过） |
+| 标题观察 | `value.title.title` | 不变（`SessionTitleObservation.value.title: SessionTitleSnapshot`） |
+| 客户端远程 | `@deepseek-ai/dsh-client-runtime` + gateway `$mount` | 无 client-runtime；仍由插件自述 `TypertRemoteContribution` 并 `ctx.remote.$mount`（codec: `create: () => parser`） |
+| 客户端服务 | `inject: ['slots','sessions','locale','remote']` | 另注入 `uiWorkspace`；会话选择改用 `uiWorkspace.openSession(target)` |
+| 跳转定位 | `snapshot.chat.nodes` 映射判定锚点存在 | 无 `chat.nodes`；以 `loadOlder()` 翻页 + 渲染 DOM 判定（`data-chat-node-key`/`data-chat-anchor-key`/`data-chat-call-id`） |
+
 ## 2. 数据流
 
 ```text

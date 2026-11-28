@@ -13,7 +13,7 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 - **自适应二段式搜索。** 阶段 1 从 128 条候选起步，按需要扩张、最多扫描 2,048 条并受时间预算约束；阶段 2 做字面校验和高亮。默认返回 100 条、最多 200 条，不会把上万行正文送进 UI。
 - **消息级精确定位。** 结果按会话分组、时间倒序；点击命中项会按需加载更早历史、滚动到目标消息并高亮。
 - **ChatGPT/VSCode 风格 UI。** 宽侧栏中的“查找聊天记录”按钮打开悬浮结果面板，可按角色筛选（全部 / 用户 / Agent / 工具）。可用按钮或 <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 快捷键打开。
-- **增量索引。** 新事件实时追加；压缩检查点只重建对应会话；会话删除同步移除；设置页显示重建进度。启动与每 5 分钟后台对账保证一致性。分支/fork 会话会索引；真正的子代理会话（`origin=subagent`）不索引。
+- **增量索引。** 新事件实时追加；表面替换（压缩检查点、tool-result 裁剪）只重建对应会话；会话删除同步移除；设置页显示重建进度。启动与每 5 分钟后台对账保证一致性。分支/fork 会话会索引；真正的子代理会话（`origin=subagent`）不索引。
 - **紧凑且有界。** schema v3 使用 contentless FTS（不在 FTS 内重复保存正文）、`detail=none` 和独立文档表。用户/Agent 消息最多索引 8 Ki 字符，工具输出最多 4 Ki 字符并保留头尾；结果会标记“索引预览”。
 - **完全本地运行。** 默认索引位于 `${DSH_HOME}/storages/memory-search/index.db`（WAL 模式），也可在设置页指定存放路径，或用环境变量 `DSH_MEMORY_SEARCH_DB`。默认逻辑预算 1 GiB。超过预算只淘汰最旧索引条目，不删除会话；设置页显示磁盘占用、覆盖起点和淘汰数量。插件不做网络请求或遥测。
 
@@ -39,7 +39,7 @@ Memory Search Plus 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 
 ## 安装
 
-要求：DeepSeek Harness `0.1.1-rc.2` 或更新，以及其支持的 Node.js 版本（`^22.19 || >=24`）。
+要求：DeepSeek Harness `0.2.2-rc.5` 或更新（会话格式 v4），以及其支持的 Node.js 版本（`^22.19 || >=24`）。
 
 将插件安装到 Web profile 后重启 Web（或重启已有的 `dsh-tunnel` / 网关进程，以便 Host 半边重新加载）：
 
@@ -57,6 +57,19 @@ dsh plugin --profile web add ./
 仓库提交了必需的 `lib/` 构建产物，因此以上安装均无需 pnpm 构建脚本。
 
 启动输出会打印 `dsh web:` 后的实际 URL（默认 `http://127.0.0.1:3080`）。
+
+### 从 1.x 升级
+
+2.0.0 是面向 DeepSeek Harness 0.2.2（会话格式 v4）的适配版本。索引 schema 未变（`SCHEMA_VERSION` 3），既有 `index.db` 可直接继续使用，无需重建。
+
+对嵌入方与分叉者而言的破坏性变更：
+
+- **会话持久化改为句柄式**：移除 `ctx.sessionPersistence.readFrom(id, fromSeq)`；插件改为打开读句柄（`open(id, 'read')` → `handle.read(fromSeq)` → `handle.close()`）。
+- **表面元数据迁移**：压缩与 tool-result 裁剪都以消息事件携带 `surfaceOp: { op: 'replace', startSeq, endSeq }` 表达；退役的 `compaction/prune` 事件词表与 `plugin=compact` source 不再出现。任何 `replace` 都会触发该会话整体重建。
+- **压缩检查点的 source 为 `kind: 'compact-checkpoint'`**，与其它注入上下文一样被排除在真人消息索引之外。
+- **客户端半边不再依赖 `@deepseek-ai/dsh-client-runtime`**（上游已移除）。改为注入 `@deepseek-ai/dsh-api-remotes`、`@deepseek-ai/dsh-api-session-controller`、`@deepseek-ai/dsh-client-locale`、`@deepseek-ai/dsh-client-ui-renderer`、`@deepseek-ai/dsh-client-ui-workspace`。
+- **会话选择迁到 workspace 视图所有者**：`ctx.sessions.open()` / `openSubagent()` 已移除；跳转改调 `ctx.uiWorkspace.openSession(target)`（`SessionTarget = SessionId | SubagentAddress`）。
+- **客户端 Session 快照不再暴露 `chat.nodes`**：跳转通过 `session.loadOlder()` 翻页直到锚点行渲染出现，并按 `data-chat-node-key` / `data-chat-anchor-key` / `data-chat-call-id` 匹配（工具行对外是 `call:<callId>`，索引锚点仍为 `9:tool-call<callId>`）。
 
 ### 更新
 
@@ -105,7 +118,7 @@ pnpm run check   # typecheck + build（tsdown）+ pack 预检
 
 ## 状态
 
-**v1.0.0。** 社区项目，非 DeepSeek 官方发布。当前兼容目标：DeepSeek Harness `0.1.1-rc.2`。
+**v2.0.0。** 社区项目，非 DeepSeek 官方发布。当前兼容目标：DeepSeek Harness `0.2.2-rc.5`（会话格式 v4）。
 
 ## 反馈
 

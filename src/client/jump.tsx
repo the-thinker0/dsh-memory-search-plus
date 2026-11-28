@@ -1,20 +1,27 @@
 /**
- * memory-search-plus — precise message location & highlight.
+ * memory-search-plus — precise message location & highlight (DSH 0.2.2).
  *
  * Clicking a hit must bring the original chat row into view in the live
  * conversation surface:
- *   1. open the target session and wait for its binding;
- *   2. wait until the history window is hydrated (`openState==='open'`) —
- *      a cold bind has empty chat + hasMore=false and would false-positive
- *      as compacted on the first click;
- *   3. page older messages until the anchor key is present (or the log is
- *      exhausted — the message was compacted);
- *   4. wait for the anchored row in ANY `[data-conversation-scroll]`
- *      (session switches leave the outgoing column mounted briefly);
- *   5. scroll the row into view, flash the row (`data-mhsp-target`, CSS
+ *   1. open the target session (workspace selection: plain id or subagent
+ *      address through `ctx.uiWorkspace.openSession`);
+ *   2. wait until its binding appears and the history window hydrates
+ *      (`openState === 'open'`) — a cold bind has empty chat + hasMore=false;
+ *   3. page older messages (`session.loadOlder()`) until the anchored row is
+ *      rendered, or the log is exhausted — the message was compacted;
+ *   4. scroll the row into view, flash the row (`data-mhsp-target`, CSS
  *      animation) and wrap in-text occurrences of the query in transient
  *      `<mark class="msp-textmark">` nodes, restored ~2.5 s later (or on
  *      unmount).
+ *
+ * DSH 0.2.2 changed the client Session snapshot: it no longer carries a
+ * `chat.nodes` map (`ISession` exposes lifecycle verbs + projections). Anchor
+ * presence is therefore read from the rendered DOM:
+ *  - message rows carry `data-chat-anchor-key` (flow key; equals the node key
+ *    unless grouped) and `data-chat-node-key` (conversation context key);
+ *  - tool rows carry `data-chat-anchor-key="call:<callId>"` and
+ *    `data-chat-call-id`; their conversation context key is
+ *    `9:tool-call<callId>` (what the host stores).
  *
  * The mechanics mirror dsh-conversation-landmarks' proven walk; the
  * additional pieces are the session-open wait and the text-level marks.
@@ -22,19 +29,21 @@
 
 export interface JumpContext {
   /**
+   * Select a session as current (workspace view owner):
+   * `ctx.uiWorkspace.openSession(target)`.
+   */
+  readonly openSession: (target: string | { parentSessionId: string; childSessionId: string }) => void
+  /**
    * Resolve the live session face for an id, or undefined while the
    * session is not bound yet (wired to `ctx.sessions.binding(...)?.session`).
    */
   readonly bindingSession: (sessionId: string) => SessionFaceLike | undefined
-  /** Select a session as current; may throw for unknown ids. */
-  readonly openSession: (sessionId: string) => void
   /**
-   * 子代理会话专用打开通道（可选）：`ctx.sessions.subagentAddress(id)` 解析直接父地址，
-   * 命中子代理会话时必须走 `openSubagent(address)`——直接 `open(childId)` 对子代理
-   * 不产生 binding，定位会永远失败（用户验收实测）。
+   * 子代理会话专用地址解析（可选）：`ctx.sessions.subagentAddress(id)`。
+   * DSH 0.2.2 的 openSession 直接接受 SubagentAddress，因此命中子代理会话时
+   * 传入地址即可，无需单独的 openSubagent 通道。
    */
   readonly resolveSubagent?: ((sessionId: string) => { parentSessionId: string; childSessionId: string } | undefined) | undefined
-  readonly openSubagent?: ((address: { parentSessionId: string; childSessionId: string }) => void) | undefined
 }
 
 export interface SessionFaceLike {
@@ -42,8 +51,8 @@ export interface SessionFaceLike {
   loadOlder(): Promise<void>
 }
 
+/** DSH 0.2.2 SessionSnapshot subset used by the jump walk. */
 export interface SnapshotLike {
-  readonly chat: { readonly nodes: { get(key: string): unknown }; readonly order: readonly string[] }
   readonly hasMore: boolean
   readonly loadingOlder: boolean
   /** dsh Session.openState: cold → loading → open | error. Absent on older faces. */
@@ -58,7 +67,6 @@ const TARGET_FLASH_MS = 1_200
 const TEXT_MARK_MS = 2_500
 const BINDING_WAIT_MS = 8_000
 const OPEN_WAIT_MS = 8_000
-const RENDER_WAIT_MS = 3_000
 const PAGE_WAIT_MS = 8_000
 
 function waitFrame(): Promise<void> {
@@ -71,9 +79,23 @@ function waitFrame(): Promise<void> {
   })
 }
 
+/** Tool-row anchor keys: the host stores `9:tool-call<callId>` (conversation
+ * context key) while the tool row advertises `call:<callId>` as its flow key. */
+const TOOL_CONTEXT_PREFIX = '9:tool-call'
+
+function matchesAnchor(row: HTMLElement, key: string): boolean {
+  if (row.dataset.chatAnchorKey === key) return true
+  if (row.dataset.chatNodeKey === key) return true
+  if (key.startsWith(TOOL_CONTEXT_PREFIX)) {
+    const callId = key.slice(TOOL_CONTEXT_PREFIX.length)
+    if (callId.length > 0 && row.dataset.chatCallId === callId) return true
+  }
+  return false
+}
+
 function findAnchor(root: ParentNode, key: string): HTMLElement | null {
-  for (const element of root.querySelectorAll<HTMLElement>('[data-chat-anchor-key]')) {
-    if (element.dataset.chatAnchorKey === key) return element
+  for (const element of root.querySelectorAll<HTMLElement>('[data-chat-anchor-key], [data-chat-node-key], [data-chat-call-id]')) {
+    if (matchesAnchor(element, key)) return element
   }
   return null
 }
@@ -96,18 +118,7 @@ export function findRenderedAnchor(key: string): { anchor: HTMLElement; scrollpo
   return null
 }
 
-/** Wait up to `RENDER_WAIT_MS` for the anchor row to appear in a live scrollport. */
-async function renderedAnchor(key: string): Promise<{ anchor: HTMLElement; scrollport: HTMLElement } | null> {
-  const deadline = Date.now() + RENDER_WAIT_MS
-  for (;;) {
-    const found = findRenderedAnchor(key)
-    if (found !== null) return found
-    if (Date.now() >= deadline) return null
-    await waitFrame()
-  }
-}
-
-/** Wait until the session is bound after `openSession`, so its snapshot is live. */
+/** Wait until the session is bound after openSession, so its snapshot is live. */
 async function waitForSession(
   sessionId: string,
   context: JumpContext,
@@ -137,7 +148,6 @@ export async function waitForHydratedSession(
     const state = snapshot.openState
     if (state === 'error') return false
     if (state === 'open') return true
-    if (state === undefined && snapshot.chat.order.length > 0) return true
     // Faces without openState: give history a short window, then proceed.
     if (state === undefined && Date.now() - started >= 1_000) return true
     if (Date.now() >= deadline) return state === 'open' || state === undefined
@@ -227,39 +237,74 @@ function highlightText(root: HTMLElement, needle: string): void {
   restoreTimer = window.setTimeout(() => restoreTextMarks(), TEXT_MARK_MS)
 }
 
-/** Page the session until the anchor is in the snapshot or the log ends. */
+/** Render grace after history is exhausted/open: React publishes the page a
+ * few frames after the snapshot says it is there, and a false "compacted"
+ * would be far worse than a short wait. */
+const RENDER_GRACE_MS = 800
+
+/**
+ * Page the session until the anchored row is RENDERED (DSH 0.2.2 has no
+ * client-side node map, so the rendered DOM is the presence oracle), or the
+ * log ends. Bounded by PAGE_WAIT_MS plus a no-progress stall guard so a
+ * third-party loadOlder bug cannot spin forever.
+ */
 export async function pageToAnchor(session: SessionFaceLike, anchorKey: string): Promise<boolean> {
   const deadline = Date.now() + PAGE_WAIT_MS
   let stalled = 0
+  let exhaustedSince: number | null = null
   for (;;) {
-    let snapshot = session.getSnapshot()
-    if (snapshot.chat.nodes.get(anchorKey) !== undefined) return true
+    if (findRenderedAnchor(anchorKey) !== null) return true
+    const snapshot = session.getSnapshot()
     if (snapshot.loadingOlder) {
       if (Date.now() >= deadline) return false
       await waitFrame()
       continue
     }
-    if (!snapshot.hasMore) return false
-    const firstKey = snapshot.chat.order[0]
-    await session.loadOlder()
-    snapshot = session.getSnapshot()
-    if (snapshot.chat.nodes.get(anchorKey) !== undefined) return true
-    if (!snapshot.hasMore && snapshot.loadingOlder !== true) return false
-    if (snapshot.chat.order[0] === firstKey && snapshot.loadingOlder !== true) {
+    if (!snapshot.hasMore) {
+      // Exhausted: keep a short render grace before declaring compacted.
+      if (exhaustedSince === null) exhaustedSince = Date.now()
+      if (Date.now() - exhaustedSince >= RENDER_GRACE_MS) return false
+      if (Date.now() >= deadline) return false
+      await waitFrame()
+      continue
+    }
+    exhaustedSince = null
+    const before = snapshot.hasMore
+    try {
+      await session.loadOlder()
+    } catch {
+      return false
+    }
+    // Let React render the newly published page before probing the DOM.
+    await waitFrame()
+    await waitFrame()
+    const after = session.getSnapshot()
+    if (findRenderedAnchor(anchorKey) !== null) return true
+    if (after.hasMore === before && after.loadingOlder !== true) {
       stalled += 1
       if (stalled > 8) return false
     } else {
       stalled = 0
     }
-    if (Date.now() >= deadline) return snapshot.chat.nodes.get(anchorKey) !== undefined
+    if (Date.now() >= deadline) return findRenderedAnchor(anchorKey) !== null
+  }
+}
+
+/** Wait up to one frame-budget for the anchored row after paging says present. */
+async function renderedAnchor(key: string): Promise<{ anchor: HTMLElement; scrollport: HTMLElement } | null> {
+  const deadline = Date.now() + 3_000
+  for (;;) {
+    const found = findRenderedAnchor(key)
+    if (found !== null) return found
+    if (Date.now() >= deadline) return null
     await waitFrame()
   }
 }
 
 /**
- * Locate a search hit in the live conversation: open the session, page to
- * the row, scroll it into view and flash it. Returns the outcome for the
- * caller to toast; the text marks restore themselves after ~2.5 s.
+ * Locate a search hit in the live conversation: open the session, page to the
+ * row, scroll it into view and flash it. Returns the outcome for the caller to
+ * toast; the text marks restore themselves after ~2.5 s.
  */
 export async function jumpToAnchor(
   sessionId: string,
@@ -268,15 +313,12 @@ export async function jumpToAnchor(
   context: JumpContext,
 ): Promise<JumpOutcome> {
   if (sessionId === '' || anchorKey === '') return { ok: false, reason: 'error' }
-  // 子代理会话（AgentTeams 成员等）必须经 openSubagent 打开，否则 binding 永不出现。
+  // 子代理会话（AgentTeams 成员等）必须经 SubagentAddress 打开，
+  // 否则 binding 不会出现；DSH 0.2.2 的 openSession 同时接受 id 与地址。
   const subagentAddress =
     typeof context.resolveSubagent === 'function' ? context.resolveSubagent(sessionId) : undefined
   try {
-    if (subagentAddress !== undefined && typeof context.openSubagent === 'function') {
-      context.openSubagent(subagentAddress)
-    } else {
-      context.openSession(sessionId)
-    }
+    context.openSession(subagentAddress ?? sessionId)
   } catch {
     return { ok: false, reason: 'no-binding' }
   }
@@ -294,14 +336,14 @@ export async function jumpToAnchor(
   if (!present) {
     const snapshot = session.getSnapshot()
     console.warn(
-      `[memory-search] jump 诊断: 锚点 ${anchorKey} 不在快照（hasMore=${String(snapshot.hasMore)}，` +
-        `openState=${String(snapshot.openState)}，已加载 ${snapshot.chat.order.length} 行）。可能被压缩替换，或锚点公式与 UI 不一致`,
+      `[memory-search] jump 诊断: 锚点 ${anchorKey} 未在渲染窗口中定位（hasMore=${String(snapshot.hasMore)}，` +
+        `openState=${String(snapshot.openState)}）。可能被压缩替换，或锚点公式与 UI 不一致`,
     )
     return { ok: false, reason: 'compacted' }
   }
   const rendered = await renderedAnchor(anchorKey)
   if (rendered === null) {
-    console.warn(`[memory-search] jump 诊断: 锚点 ${anchorKey} 在快照中但 ${RENDER_WAIT_MS}ms 内未渲染成 DOM 行`)
+    console.warn(`[memory-search] jump 诊断: 锚点 ${anchorKey} 已翻页命中但未渲染成 DOM 行`)
     return { ok: false, reason: 'not-rendered' }
   }
   const { anchor, scrollport } = rendered

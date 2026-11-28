@@ -1,6 +1,6 @@
 {
   "sessionId": "ses-compact-0002",
-  "note": "压缩检查点：user/message + data.source={kind:\"plugin\",plugin:\"compact\"}，surfaceOp={start,end} 替换 → 旧表面节点变 shadowed，检查点与后续 append 为 current。records 由真实 foldSurface 验证。",
+  "note": "压缩检查点（DSH 0.2.2 format v4）：user/message + data.source={kind:\"compact-checkpoint\",compactionId}，surfaceOp={op:\"replace\",startSeq,endSeq} 替换 → 旧表面节点变 shadowed，检查点与后续 append 为 current。records 由真实 foldSurface 验证。",
   "session": {
     "type": "session",
     "id": "ses-compact-0002",
@@ -207,8 +207,8 @@
       "time": 6,
       "surfaceOp": {
         "op": "replace",
-        "start": 2,
-        "end": 10
+        "startSeq": 2,
+        "endSeq": 10
       },
       "sourceEventSeqs": [
         2,
@@ -221,8 +221,8 @@
         "id": "c-compact",
         "role": "user",
         "source": {
-          "kind": "plugin",
-          "plugin": "compact"
+          "kind": "compact-checkpoint",
+          "compactionId": "compact-fixture-1"
         },
         "content": [
           {

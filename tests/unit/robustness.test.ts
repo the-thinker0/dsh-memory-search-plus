@@ -226,12 +226,26 @@ describe.skipIf(skip)('robustness and drift guards', () => {
 
   it('offline and live surface rewrite events share one predicate', () => {
     const requires = types.mod!.requiresSurfaceRebuild as (event: unknown) => boolean
-    expect(requires({ type: 'compaction/prune' })).toBe(true)
+    // DSH 0.2.2 format v4: compaction and tool-result pruning both land as a
+    // surface `replace`; there is no dedicated compaction event type.
+    expect(requires({
+      type: 'user/message',
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 9 },
+      sourceEventSeqs: [1, 2, 9],
+    })).toBe(true)
+    expect(requires({
+      type: 'tool/result',
+      surfaceOp: { op: 'replace', startSeq: 3, endSeq: 4 },
+      sourceEventSeqs: [4],
+    })).toBe(true)
+    expect(requires({ type: 'user/message', surfaceOp: 'append' })).toBe(false)
+    expect(requires({ type: 'assistant/message', data: {} })).toBe(false)
+    // Retired vocabulary: a v3 compaction marker must not trigger rebuilds on v4.
+    expect(requires({ type: 'compaction/prune' })).toBe(false)
     expect(requires({
       type: 'user/message',
       data: { source: { kind: 'plugin', plugin: 'compact' } },
-    })).toBe(true)
-    expect(requires({ type: 'user/message', data: {} })).toBe(false)
+    })).toBe(false)
     expect(requires(null)).toBe(false)
     expect(requires('malformed')).toBe(false)
   })

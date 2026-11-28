@@ -1,20 +1,27 @@
 /**
- * extract — 事件文本抽取与锚点键。
+ * extract — 事件文本抽取与锚点键（DSH 0.2.2 format v4）。
  *
- * 索引范围（ADR-12，用户验收裁定）：索引会话可见正文与工具文字——
- *  - user/message → contentText(data.content)
+ * 索引范围（ADR-12）：会话可见正文与工具文字——
+ *  - user/message → contentText(data.content)（仅 source.kind === 'user' 的真人发言）
  *  - assistant/message → contentText(data.message.content)
- *  - tool/call、tool/result → 有界工具预览；todo、turn 统计等跳过。
- * 锚点键公式（消息级定位，与 dsh-client-ui-conversation chat projection 的
- * conversationContextKey(kind,id)=`${kind.length}:${kind}${id}` 一致）：
- *  - user/message → "13:input-message"+id
- *  - assistant/message → "14:assistant-step"+turn+":"+step
- *  - 其余 → null。
- * joinText = trim → filter(Boolean) → join("\n")。
+ *  - tool/call、tool/result → 有界工具预览；turn/step 边界、request/header 跳过。
+ *
+ * 锚点键（与 dsh-client-ui-conversation 的 conversationContextKey 一致：
+ * `${kind.length}:${kind}${id}`，kind/id 由 chat node definition 决定）：
+ *  - user/message → "13:input-message" + String(data.id)（UserMessage.id）
+ *  - assistant/message → "14:assistant-step" + turn + ":" + step
+ *  - tool/call → "9:tool-call" + callId（tool/call 是 log-only 事件，其节点键即该值）
+ *  - tool/result → "9:tool-call" + String(data.message.source.callId)
+ *  - 其余 → null（可索引不可定位）。
+ *
+ * Surface 折叠（v4）：只有 SurfaceEventType（system/developer/user/assistant/
+ * tool-result）事件携带 surfaceOp：`'append'` 或
+ * `{ op: 'replace', startSeq, endSeq }`；`tool/call` 恒为 log-only。
+ * 压缩/裁剪都以 replace 表达，因此 replace 事件触发整会话重建。
  */
 
 import { boundIndexText } from './index-text.ts'
-import { type IndexRecord, type SessionEvent, type Surface } from './types.ts'
+import { isSurfaceReplacement, type IndexRecord, type SessionEvent, type Surface } from './types.ts'
 
 /** trim → filter 空 → join("\n")。 */
 export function joinText(parts: readonly string[]): string {
@@ -26,8 +33,10 @@ export function joinText(parts: readonly string[]): string {
   return out.join('\n')
 }
 
-/** content 块 → 文本：text→text；reasoning→跳过；tool-call→[name, arguments]；
- * tool-result→content 递归；其余/非对象→跳过。 */
+/** content 块 → 文本（v4 ContentBlock: text/reasoning/image/file/tool-call/
+ * tool-addition/tool-removal）：text→text；reasoning 跳过；tool-call→[name,
+ * arguments]；其余→跳过（image/file 无正文；tool-addition/removal 是工具曝光
+ * 控制，不属于对话内容）。防御兼容旧格式的 tool-result 递归块。 */
 export function contentText(content: unknown): string {
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
@@ -45,6 +54,7 @@ export function contentText(content: unknown): string {
         parts.push(typeof block.arguments === 'string' ? block.arguments : '')
         break
       case 'tool-result':
+        // Legacy pre-v4 block shape (defensive).
         parts.push(contentText(block.content))
         break
       default:
@@ -54,13 +64,10 @@ export function contentText(content: unknown): string {
   return joinText(parts)
 }
 
-/** 真人发言判定（用户验收实测裁定）：`user/message` 且 `source.kind === 'user'`
- * 严格相等。实测注入消息的 source 形状（全部排除）：
- *  - {kind:'subagent-settled', form:'notice'}  子代理完成通知
- *  - {kind:'plugin', plugin:'dsh-agent-teams'} 团队消息
- *  - {kind:'plugin', plugin:'@deepseek-ai/dsh-system-prompt'} 系统上下文快照
- *  - {kind:'skill-catalog'} / {kind:'plugin', plugin:'user-approval'} 等
- * 缺 source 的旧日志按真人发言处理（防御）。 */
+/** 真人发言判定（v4）：`user/message` 的 data.source.kind === 'user' 严格相等。
+ * v4 中注入上下文由各生产者声明自己的 kind（instructions/catalog/snapshot/
+ * notice/relay/recall 等，不再是统一的 'plugin'），因此任何非 'user' 的 kind
+ * 都被排除。缺 source 的旧日志按真人发言处理（防御）。 */
 export function isHumanUserMessage(event: SessionEvent): boolean {
   if (event.type !== 'user/message') return false
   const source = event.data?.source
@@ -73,9 +80,8 @@ export function isHumanUserMessage(event: SessionEvent): boolean {
  * 索引范围（ADR-12 按用户验收两轮修订）：会话可见正文 + 工具文字——
  *  - user/message 且 source.kind==='user'（人发给 Agent 的可见文字；含 steering）
  *  - assistant/message（Agent 最终展示的可见文字，含正文中的代码块/Markdown/报错）
- *  - tool/call（工具名 + 参数）、tool/result（输出 + 错误名/码）——用户裁定纳入
- *    （筛选标签「工具」，命中行黄色左标）
- *  - 注入上下文、todo、turn 统计等**不进入索引**。 */
+ *  - tool/call（工具名 + 参数）、tool/result（输出 + 错误名/码）
+ *  - 注入上下文、turn/step 边界、request/header 等不进入索引。 */
 export function extractSessionEventText(event: SessionEvent): string {
   const data = event.data as Record<string, unknown> | null | undefined
   switch (event.type) {
@@ -102,7 +108,8 @@ export function extractSessionEventText(event: SessionEvent): string {
   }
 }
 
-/** 锚点键公式（消息级定位）：
+/** 锚点键公式（消息级定位；与 dsh-client-ui-conversation 的
+ * conversationContextKey(kind,id) = `${kind.length}:${kind}${id}` 一致）：
  *  user/message → "13:input-message"+id
  *  assistant/message → "14:assistant-step"+turn+":"+step
  *  tool/call → "9:tool-call"+callId
@@ -129,7 +136,7 @@ export function anchorKeyFor(event: SessionEvent): string | null {
     case 'tool/result': {
       const message = data?.message as Record<string, unknown> | undefined
       const source = message?.source as Record<string, unknown> | undefined
-      const callId = source?.callId
+      const callId = source?.callId ?? message?.toolCallId
       return callId === undefined || callId === null ? null : '9:tool-call' + String(callId)
     }
     default:
@@ -138,11 +145,11 @@ export function anchorKeyFor(event: SessionEvent): string | null {
 }
 
 /**
- * Local equivalent of dsh `foldSurface` for a raw session log:
- * `surfaceOp.replace` / `sourceEventSeqs` mark the old range shadowed;
- * `tool/call` stays log-only (even inside a replaced range); everything
- * else is current. Lets rebuild skip the second `filterEvents` persistence
- * read, which serializes on the same session id.
+ * Local equivalent of dsh foldSurface for a raw session log (format v4):
+ * a surface `replace` (startSeq..endSeq) plus `sourceEventSeqs` mark the old
+ * range shadowed; `tool/call` stays log-only; everything else is current.
+ * Lets rebuild skip the second `filterEvents` persistence read, which
+ * serializes on the same session id.
  */
 export function foldRawEventSurfaces(events: readonly SessionEvent[]): Map<number, Surface> {
   let maxSeq = -1
@@ -155,16 +162,11 @@ export function foldRawEventSurfaces(events: readonly SessionEvent[]): Map<numbe
   const replaced = new Set<number>()
   for (const event of events) {
     if (event === null || typeof event !== 'object') continue
-    const op = event.surfaceOp
-    if (op !== null && typeof op === 'object') {
-      const rec = op as { op?: unknown; start?: unknown; end?: unknown }
-      if (
-        rec.op === 'replace' &&
-        Number.isSafeInteger(rec.start) &&
-        Number.isSafeInteger(rec.end)
-      ) {
-        const lo = Math.min(rec.start as number, rec.end as number)
-        const hi = Math.max(rec.start as number, rec.end as number)
+    if (isSurfaceReplacement(event)) {
+      const rec = event.surfaceOp as { startSeq?: unknown; endSeq?: unknown }
+      if (Number.isSafeInteger(rec.startSeq) && Number.isSafeInteger(rec.endSeq)) {
+        const lo = Math.min(rec.startSeq as number, rec.endSeq as number)
+        const hi = Math.max(rec.startSeq as number, rec.endSeq as number)
         // start/end are event seqs. Never iterate lo..hi — a timestamp-like
         // span would lock the event loop for minutes.
         if (lo >= 0 && hi <= maxSeq) ranges.push([lo, hi])
@@ -199,7 +201,7 @@ export function foldRawEventSurfaces(events: readonly SessionEvent[]): Map<numbe
 }
 
 /**
- * Build index rows from a raw event log (readFrom / readSession).
+ * Build index rows from a raw event log (readSession / sessionPersistence read).
  * Used by the fast rebuild path so we do not also call filterEvents —
  * those two persistence reads serialize on the same session id.
  * Surfaces are folded from the log unless an explicit override is passed

@@ -5,11 +5,23 @@ import { defineConfig } from 'tsdown'
 const PLUGIN_ID = 'dsh-memory-search-plus'
 
 /**
- * Modules the Web client runtime already provides (bundled with
- * dsh-client-runtime / dsh-client-locale / dsh-client-ui-conversation and the
- * app shell). They must be left as `require(...)` calls so the
- * `window.__ModuleLoader__` factory `require` can resolve them; bundling them
- * would duplicate the app's own module instances.
+ * DSH 0.2.2 host packages the plugin must NOT bundle: the Host process already
+ * owns exactly one `@deepseek-ai/cordis` Service base and one
+ * `@deepseek-ai/dsh-typert-protocol` marker registry. Bundling either would
+ * create a second copy, so decorator markers (`@Remote`) or Service identity
+ * would no longer be visible to the Host Gateway. Keep them as external
+ * imports, matching first-party plugin packaging.
+ */
+const HOST_EXTERNALS = [
+  '@deepseek-ai/cordis',
+  '@deepseek-ai/dsh-typert-protocol',
+] as const
+
+/**
+ * Modules the Web client runtime already provides (the app shell bundles
+ * react + the ui/api packages). They must be left as `require(...)` calls so
+ * the `window.__ModuleLoader__` factory `require` can resolve them; bundling
+ * them would duplicate the app's own module instances.
  */
 const CLIENT_EXTERNALS = [
   'react',
@@ -17,12 +29,15 @@ const CLIENT_EXTERNALS = [
   'react-dom',
   'react-dom/client',
   '@deepseek-ai/cordis',
-  '@deepseek-ai/dsh-client-runtime',
-  '@deepseek-ai/dsh-client-runtime/client',
+  '@deepseek-ai/dsh-api-remotes',
+  '@deepseek-ai/dsh-api-session-controller',
   '@deepseek-ai/dsh-client-locale',
   '@deepseek-ai/dsh-client-locale/client',
   '@deepseek-ai/dsh-client-ui-conversation',
+  '@deepseek-ai/dsh-client-ui-renderer',
   '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-workspace',
+  '@deepseek-ai/dsh-typert-protocol',
 ] as const
 
 /** Client entry candidates: `src/client/index.tsx` preferred, `src/client.tsx` fallback. */
@@ -51,6 +66,10 @@ const host: UserConfig = {
   target: 'es2024',
   dts: false,
   clean: true,
+  deps: {
+    neverBundle: [...HOST_EXTERNALS],
+    alwaysBundle: (id: string) => !HOST_EXTERNALS.some((external) => external === id),
+  },
   outputOptions: {
     entryFileNames: 'index.js',
   },

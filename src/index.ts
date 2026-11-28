@@ -12,9 +12,9 @@
  * H2/H3（t11 采纳 REVIEW-architect）：
  *  - session_state 持久水印：upsert/重建回写 max_seq/dirty/built_at；压缩检查点置
  *    dirty=1 持久化；启动 = 空库才 rebuildAll，非空库只 reconcile（断点续建语义）；
- *  - reconcile：① 新会话补索引 ② max_seq 缺口 readFrom(max_seq+1) 补齐 ③ 孤儿删除；
+ *  - reconcile：① 新会话补索引 ② max_seq 缺口 sessionPersistence 句柄读补齐 ③ 孤儿删除；
  *  - H3：全量重建 worker 池并发（env DSH_MEMORY_SEARCH_REINDEX_CONCURRENCY，默认 8，clamp 1..16）。
- *  - 重建热路径只 readFrom/readSession 一次，surface 由本地 foldRawEventSurfaces 折叠；
+ *  - 重建热路径只做一次持久化读（open+read）或 readSession，surface 由本地 foldRawEventSurfaces 折叠；
  *    filterEvents 仅在原始日志读空时回退。
  *
  * - 可选服务：ctx.get('sessionQuery') / ctx.get('sessionPersistence')；缺失时插件可加载
@@ -57,6 +57,7 @@ import {
   type SessionEvent,
   type SessionPersistenceLike,
   type SessionQueryLike,
+  type SessionRecordLike,
   type Surface,
   type TitleObservation,
 } from './types.ts'
@@ -173,11 +174,8 @@ function parentSessionOf(session: unknown): string | undefined {
   return undefined
 }
 
-type SessionListRecord = {
-  id?: string
-  origin?: unknown
-  header?: { id?: string; parentSession?: string; origin?: unknown }
-}
+/** DSH 0.2.2 SessionRecord: `header` is required; legacy flat fields kept defensive. */
+type SessionListRecord = SessionRecordLike
 
 function sessionListId(record: SessionListRecord): string | undefined {
   const id = record.header?.id
@@ -222,6 +220,32 @@ function titleProbeHits(ids: Iterable<string>): SearchHit[] {
     })
   }
   return hits
+}
+
+/**
+ * DSH 0.2.2 句柄式持久化读取：open(id,'read') → read(fromSeq) → close()。
+ * 句柄必须释放，否则持续占用后端资源；close 失败不掩盖读取结果。
+ * @param persistence - ctx.sessionPersistence 的窄接口。
+ * @param sessionId - 目标会话 id。
+ * @param fromSeq - 起始逻辑 seq（0 = 全量）。
+ * @returns 读到的连续事件切片（升序）。
+ */
+async function readPersistedEvents(
+  persistence: SessionPersistenceLike,
+  sessionId: string,
+  fromSeq: number,
+): Promise<SessionEvent[]> {
+  const handle = await persistence.open(sessionId, 'read')
+  try {
+    const result = await handle.read(fromSeq)
+    return Array.isArray(result?.events) ? result.events : []
+  } finally {
+    try {
+      await handle.close()
+    } catch {
+      /* 句柄已释放或后端已关闭，读取结果仍有效 */
+    }
+  }
 }
 
 /**
@@ -464,7 +488,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   // -------------------------------------------------------------------------
-  // 会话重建（filterEvents 为 surface 事实源；readSession/readFrom 提供锚点键）
+  // 会话重建（filterEvents 为 surface 事实源；readSession/句柄读提供锚点键）
   // -------------------------------------------------------------------------
   /** 正在重建的会话（并发守卫：同会话只跑一个重建，避免重复删除+重插）。 */
   private readonly rebuildingSessions = new Set<string>()
@@ -472,10 +496,9 @@ class MemorySearchRemoteService extends TypertRemoteService {
   /**
    * 锚点键原始事件来源（按实测读取成本选择，ARCHITECTURE §8：filterEvents 串行
    * 288s/109 会话，读取路径是建库瓶颈，必须避免每会话二次全量读）：
-   *  1. 优先 sessionPersistence.readFrom(id, 0)——detached 物理后缀读（无 replay
-   *     校验/无准备缓存），历史持久化会话全量日志一次到手，成本最低；船长实测
-   *     32,898 条事件会话全量可取（{meta, events}，events 为 {type,seq,time,data}，
-   *     无 surface 字段——surface 以 filterEvents 为事实源，此处仅取锚点）；
+   *  1. 优先 sessionPersistence.open(id, 'read') + handle.read(0)（DSH 0.2.2 的
+   *     句柄式存储读；detached 物理后缀读，历史持久化会话全量日志一次到手，
+   *     成本最低）；读完必须 close 释放句柄；
    *  2. 为空（活的会话尚无持久化日志）→ 回退 sessionQuery.readSession
    *     （live-preferred，含未持久化尾部；仅对少量活跃会话触发）；
    *  3. 仍失败 → 锚点 null（可搜索不跳转，不致命）。
@@ -484,8 +507,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
     const persistence = this.persistenceService()
     if (persistence !== undefined) {
       try {
-        const { events } = await persistence.readFrom(sessionId, 0)
-        if (Array.isArray(events) && events.length > 0) return events
+        const events = await readPersistedEvents(persistence, sessionId, 0)
+        if (events.length > 0) return events
       } catch {
         /* 回退到 live 来源 */
       }
@@ -516,7 +539,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   /**
-   * Fast rebuild: one persistence read (readFrom / readSession). Surface is
+   * Fast rebuild: one persistence read (handle open+read / readSession). Surface is
    * folded locally from surfaceOp/sourceEventSeqs so compacted sessions do
    * not pay a second filterEvents load on the same per-id queue.
    * filterEvents is only the fallback when the raw log is empty.
@@ -631,8 +654,8 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   // -------------------------------------------------------------------------
-  // H3：并发构建池（默认 8，范围 1..16）。热路径只 readFrom/readSession 一次。
-  // 并发不宜再加：readFrom 会把整份解压日志留在内存，16 路会把磁盘和 GC 打满。
+  // H3：并发构建池（默认 8，范围 1..16）。热路径只做一次持久化读或 readSession。
+  // 并发不宜再加：整份日志读会把解压日志留在内存，16 路会把磁盘和 GC 打满。
   // -------------------------------------------------------------------------
   /**
    * 并发构建会话列表（每会话一次 raw log + 同事务 upsert）。
@@ -994,7 +1017,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
         if (!(await this.buildSessions(needsBuild))) complete = false
       }
 
-      // ② max_seq 缺口补齐（L4：readFrom(max_seq+1)；每周期上限 RECONCILE_BATCH，串行廉价后缀读）
+      // ② max_seq 缺口补齐（L4：open+read(max_seq+1)；每周期上限 RECONCILE_BATCH，串行廉价后缀读）
       let scanned = 0
       for (const sessionId of remaining) {
         if (this.closed) return false
@@ -1004,12 +1027,7 @@ class MemorySearchRemoteService extends TypertRemoteService {
         if (row === undefined) continue
         let events: SessionEvent[] = []
         try {
-          const result = await persistence.readFrom(sessionId, row.maxSeq + 1)
-          if (!Array.isArray(result?.events)) {
-            complete = false
-            continue
-          }
-          events = result.events
+          events = await readPersistedEvents(persistence, sessionId, row.maxSeq + 1)
         } catch {
           complete = false
           continue

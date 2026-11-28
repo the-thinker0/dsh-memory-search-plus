@@ -151,8 +151,13 @@ const en = {
  * the inject gate) and close over it. Slot `inject()` callbacks run on the
  * renderer fiber; `ctx.remote.memorySearch` there throws
  * `cannot get property "remote.memorySearch" without inject`.
+ *
+ * DSH 0.2.2: navigation moved out of the session controller — `ctx.sessions`
+ * no longer exposes open()/openSubagent(). Selection is owned by the
+ * workspace view service (`ctx.uiWorkspace.openSession(target)`, where
+ * SessionTarget = SessionId | SubagentAddress).
  */
-export const inject = ['slots', 'sessions', 'locale', 'remote']
+export const inject = ['slots', 'sessions', 'locale', 'remote', 'uiWorkspace']
 
 function mountedMemorySearch(ctx: { get?: (name: string) => unknown }): RemoteMemorySearch {
   const face = ctx.get?.('remote.memorySearch') as RemoteMemorySearch | undefined
@@ -206,11 +211,12 @@ export async function apply(ctx: any): Promise<void> {
     order: 100,
     locale: NS,
     inject: () => ({
-      openSession: (sessionId: string) => ctx.sessions.open(sessionId),
+      // Selection: one workspace verb covers plain sessions and subagent
+      // addresses (`SessionTarget = SessionId | SubagentAddress`).
+      openSession: (target: string | { parentSessionId: string; childSessionId: string }) =>
+        ctx.uiWorkspace.openSession(target as never),
       bindingSession: (sessionId: string) => ctx.sessions.binding(sessionId)?.session,
       resolveSubagent: (sessionId: string) => ctx.sessions.subagentAddress(sessionId),
-      openSubagent: (address: { parentSessionId: string; childSessionId: string }) =>
-        ctx.sessions.openSubagent(address),
       remote: memorySearch,
     }),
   }, SearchPanel))

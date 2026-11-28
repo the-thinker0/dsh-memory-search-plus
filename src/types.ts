@@ -4,6 +4,12 @@
  * These types are the QA contract surface (tests/README.md「QA 测试契约」):
  * every JSON crossing the plugin boundary is a plain data object — no
  * Service/Session/Cordis live references may appear inside.
+ *
+ * DSH 0.2.2 format v4: the raw session log stores SessionEvent values whose
+ * surface metadata is `surfaceOp: 'append' | { op: 'replace', startSeq, endSeq }`
+ * plus optional `sourceEventSeqs`; `tool/call` is a log-only event (never a
+ * surface event). Compaction is expressed as a surface `replace`, there is no
+ * dedicated compaction event type.
  */
 
 /** dsh surface classification of one event in a session log. */
@@ -18,7 +24,7 @@ export interface IndexRecord {
   surface: Surface
   text: string
   /** Precise anchor for message-level jump; null when the event type is not
-   * locatable (todo/write, turn/end, …) — such docs are searchable but the
+   * locatable (turn/end, request/header, …) — such docs are searchable but the
    * client renders them non-jumpable. */
   anchorKey: string | null
   /** Internal/search-cache representation flag. Callers may omit it. */
@@ -94,7 +100,7 @@ export interface SessionStateRow {
   sessionId: string
   /** 已索引的最大事件 seq；-1 表示未索引任何事件。 */
   maxSeq: number
-  /** 1 = 压缩检查点后待整会话重建（持久化脏标记）。 */
+  /** 1 = 表面替换（压缩/裁剪）后待整会话重建（持久化脏标记）。 */
   dirty: number
   /** 首次索引完成时间（epoch ms）或 null。 */
   builtAt: number | null
@@ -102,7 +108,7 @@ export interface SessionStateRow {
   docs: number
 }
 
-/** readTitleSnapshots 观察结果（真实形状 status/value.title.title，扁平防御兼容）。 */
+/** readTitleSnapshots 观察结果（DSH 0.2.2：status/value.title.title，扁平防御兼容）。 */
 export interface TitleObservation {
   sessionId?: string
   id?: string
@@ -142,14 +148,41 @@ export interface SearchIndex {
   endBatch(): void
 }
 
-/** One raw session log event (shape of session.jsonl.zstd decompressed). */
+/** DSH 0.2.2 format-v4 surface operation carried by message events. */
+export interface SurfaceOpLike {
+  op?: string
+  startSeq?: number
+  endSeq?: number
+}
+
+/** One raw session log event (shape of session.jsonl.zstd decompressed, format v4). */
 export interface SessionEvent {
   type: string
   seq?: number
   time?: number
   data?: Record<string, unknown> | null
-  surfaceOp?: string | { op?: string; start?: number; end?: number }
+  /** `'append'` or `{ op: 'replace', startSeq, endSeq }`; absent on log-only events. */
+  surfaceOp?: string | SurfaceOpLike
   sourceEventSeqs?: number[]
+}
+
+/** One listSessions() record (DSH 0.2.2 SessionRecord shape; header is required). */
+export interface SessionRecordLike {
+  header?: { id?: string; parentSession?: string; origin?: unknown }
+  /** Legacy flat shape (pre-0.2 logs / defensive). */
+  id?: string
+  origin?: unknown
+}
+
+/** Handle-based read access to one stored session (DSH 0.2.2 sessionPersistence). */
+export interface SessionReadHandleLike {
+  read(offset?: number, length?: number): Promise<{ events: SessionEvent[] }>
+  close(): Promise<void>
+}
+
+/** Narrow view of the dsh `sessionPersistence` service the plugin uses. */
+export interface SessionPersistenceLike {
+  open(id: string, access: 'read' | 'write'): Promise<SessionReadHandleLike>
 }
 
 /** Narrow view of the dsh `sessionQuery` service the plugin uses. */
@@ -158,7 +191,7 @@ export interface SessionQueryLike {
     sessionId: string,
     filters: unknown[],
   ): Promise<Array<{ sessionId: string; seq: number; type: string; time: number; surface: Surface; text: string }>>
-  listSessions(): Promise<Array<{ id?: string; header?: { id?: string } }>>
+  listSessions(): Promise<SessionRecordLike[]>
   readTitleSnapshots(
     sessionIds: string[],
   ): Promise<unknown[]>
@@ -166,44 +199,35 @@ export interface SessionQueryLike {
    * Live-preferred full raw log read (dsh `readSession`); optional — used as
    * the primary anchor-key source when rebuilding a session, so live sessions
    * with an unpersisted tail still get precise anchors. Falls back to
-   * `sessionPersistence.readFrom(id, 0)`.
+   * `sessionPersistence.open(id, 'read').read(0)`.
    */
   readSession?(sessionId: string): Promise<{ session?: unknown; events: SessionEvent[] }>
 }
 
-/** Narrow view of the dsh `sessionPersistence` service the plugin uses. */
-export interface SessionPersistenceLike {
-  readFrom(
-    id: string,
-    fromSeq: number,
-  ): Promise<{ meta?: unknown; events: SessionEvent[] }>
-}
-
-/** Compaction checkpoint predicate (dsh 0.1.1: user/message + plugin=compact). */
-export function isCompactionCheckpoint(event: unknown): boolean {
+/**
+ * Surface-replacement predicate (DSH 0.2.2 format v4): a message event whose
+ * `surfaceOp` is `{ op: 'replace', startSeq, endSeq }` shadows an existing
+ * surface range. Compaction and tool-result pruning both land as replacements;
+ * there is no dedicated compaction event type in v4.
+ */
+export function isSurfaceReplacement(event: unknown): boolean {
   if (event === null || typeof event !== 'object') return false
-  const candidate = event as SessionEvent
-  const source = candidate.data?.source as Record<string, unknown> | undefined
-  return (
-    candidate.type === 'user/message' &&
-    source !== undefined &&
-    source.kind === 'plugin' &&
-    source.plugin === 'compact'
-  )
+  const op = (event as SessionEvent).surfaceOp
+  if (op === null || typeof op !== 'object') return false
+  return (op as SurfaceOpLike).op === 'replace'
 }
 
 /** Events that rewrite the visible session surface and therefore require an
  * authoritative whole-session rebuild. Used by both the live event path and
- * offline reconcile so compactions that happened while the plugin was down
+ * offline reconcile so replacements that happened while the plugin was down
  * cannot leave ghost hits behind. */
 export function requiresSurfaceRebuild(event: unknown): boolean {
-  if (event === null || typeof event !== 'object') return false
-  return isCompactionCheckpoint(event) || (event as SessionEvent).type === 'compaction/prune'
+  return isSurfaceReplacement(event)
 }
 
-/** True subagent sessions (`origin === 'subagent'`). Forked user chats also
- * carry `parentSession` and must still be indexed — that field is not a
- * subagent discriminator. */
+/** True subagent sessions (`origin === 'subagent'`; v4 header vocabulary).
+ * Forked user chats also carry `parentSession` and must still be indexed —
+ * that field is not a subagent discriminator. */
 export function isSubagentOrigin(origin: unknown): boolean {
   if (origin === 'subagent') return true
   if (origin !== null && typeof origin === 'object' && (origin as { kind?: unknown }).kind === 'subagent') {

@@ -30,14 +30,22 @@ tests/
   unit/                 # vitest 用例
     fixtures.test.ts   # 夹具完整性（不依赖实现，恒运行）
     tokenizer.test.ts  # tokenize + buildFtsQuery
-    extract.test.ts    # extractSessionEventText + contentText/joinText
+    extract.test.ts    # extractSessionEventText + contentText/joinText + foldRawEventSurfaces
     anchor.test.ts     # anchorKeyFor
     indexer.test.ts    # 建库/插入/增量/压缩重建/删除/持久化
     search.test.ts     # 二段式搜索全部语义 + computeSpans/buildSnippet
     degrade.test.ts    # node:sqlite 降级路径 + 静态守卫
+    robustness.test.ts # 迁移/容量/表面替换谓词/漂移守卫
+    fault-paths.test.ts# 忙锁/满盘/拥挤迁移/桶溢出等故障路径（真实 node:sqlite）
+    db-path.test.ts    # 索引路径解析/迁移/备份
+    client.test.ts     # 客户端纯函数（normalize/group/snippet/role）
+    rpc-titles.test.ts # RPC 标题升级与父标题
+    jump.test.ts       # 跳转 hydration + DOM 锚点翻页（DOM stub）
   helpers/load-module.ts
   README.md
 ```
+
+宿主半步还有一条可复现的集成冒烟（不依赖真实 DSH）：`node scripts/smoke-host-v4.mjs` 用真实 Cordis 上下文 + 模拟 DSH 0.2.2 的 `sessionQuery`/`sessionPersistence`（句柄读）挂载 `lib/index.js`，验证建索引、搜索、标题升级与表面替换重建。
 
 ## 夹具来源（ground truth 验证）
 
@@ -47,7 +55,7 @@ tests/
 - `@deepseek-ai/dsh-session` 的 `foldSurface`（surface 分类 current/shadowed/log-only）→ records.surface
 - 锚点键公式 → records.anchorKey / expectedAnchorKey
 
-事件结构与 `session.jsonl.zstd` 解压结果一致：`session` 头 + events（`seq` 从 0 连续，`events[i].seq === i`）；表面事件（user/message、assistant/message、tool/result）带 `surfaceOp`；压缩检查点 = `user/message` + `data.source = { kind: 'plugin', plugin: 'compact' }` + `surfaceOp = { op:'replace', start, end }` + `sourceEventSeqs`（dsh 0.1.1 实测：未观察到 `type:'compaction'` 事件，任务书中的 compaction 事件形状以 `event-cases.json` 的 `compaction-event` 用例兜底，其抽取语义为 `""`）。
+事件结构与 DSH 0.2.2 的 `session.jsonl.zstd` 解压结果一致（**会话格式 v4**）：`session` 头 + events（`seq` 从 0 连续，`events[i].seq === i`）；只有表面事件（system/developer/user/assistant/tool-result）携带 `surfaceOp`，其值为 `'append'` 或 `{ op: 'replace', startSeq, endSeq }`，`tool/call` 是 log-only 事件（无 surfaceOp）；压缩检查点 = `user/message` + `data.source = { kind: 'compact-checkpoint', compactionId }` + `surfaceOp = { op:'replace', startSeq, endSeq }` + `sourceEventSeqs`。v4 已退役 `type:'compaction/prune'` 事件词表与 `plugin=compact` source：任何 `replace` 都视为表面替换并触发该会话整体重建，检查点本身因非真人 source 不进入索引。
 
 ## QA 测试契约（implement-host 必须对齐 · 改动需经 captain/architect 确认）
 

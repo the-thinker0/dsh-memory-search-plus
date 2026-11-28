@@ -147,9 +147,11 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
       type: 'user/message',
       seq: 5,
       time: 21,
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 4 },
+      sourceEventSeqs: [1, 2, 3, 4],
       data: {
         id: 'c-1',
-        source: { kind: 'plugin', plugin: 'compact' },
+        source: { kind: 'compact-checkpoint', compactionId: 'compact-1' },
         content: [{ type: 'text', text: '压缩摘要：查找聊天记录' }],
       },
     };
@@ -189,7 +191,7 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
     expect(bySeq.get(13)).toMatchObject({ surface: 'current', type: 'assistant/message' });
   });
 
-  it('fold replace 按区间判断，超大 start/end 不会卡死', () => {
+  it('fold replace 按 startSeq/endSeq 区间判断，超大区间不会卡死', () => {
     const fold = loaded.mod!.foldRawEventSurfaces as (events: any[]) => Map<number, string>;
     const started = performance.now();
     const surfaces = fold([
@@ -199,7 +201,7 @@ describe.skipIf(notLoaded(loaded))('extract (src/extract.ts)', () => {
       },
       {
         type: 'user/message', seq: 1, time: 2,
-        surfaceOp: { op: 'replace', start: 0, end: Number.MAX_SAFE_INTEGER },
+        surfaceOp: { op: 'replace', startSeq: 0, endSeq: Number.MAX_SAFE_INTEGER },
         sourceEventSeqs: [0],
         data: { id: 'b', source: { kind: 'user' }, content: [{ type: 'text', text: '新' }] },
       },

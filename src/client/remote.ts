@@ -1,13 +1,15 @@
 /**
  * Client-side Typert Remote contribution for this plugin.
  *
- * `remote.goals` exists because `dsh-api-remotes` $mounts a generated
- * artifact. Third-party plugins are not in that assembly, so this client
- * must $mount its own contribution — otherwise `inject: ['remote.memorySearch']`
- * waits forever (host indexing completing does not publish the client face).
+ * DSH 0.2.2: generated packages export \`./remote\` artifacts and the Client
+ * assembly $mounts them. Third-party plugins are not in that assembly, so this
+ * client must $mount its own contribution — otherwise the namespace
+ * (\`remote.memorySearch\`) is never installed.
  *
- * Codecs are passthrough: Host already returns plain JSON envelopes; the
- * gateway only requires `mode: 'strict'` + `schema.parse`.
+ * Codec shape in 0.2.2: \`{ mode: 'strict', typeSymbol, create: () => parser }\`
+ * (\`create\` materializes the parser; Host already returns plain JSON envelopes,
+ * so the parser is a passthrough). Descriptor shape matches
+ * \`InvocationDescriptor\`: id/service/namespace/method/invocation/parameters/result.
  */
 
 const json = {
@@ -16,8 +18,14 @@ const json = {
   },
 }
 
-function codec(typeSymbol: string): { mode: 'strict'; typeSymbol: string; schema: typeof json } {
-  return { mode: 'strict', typeSymbol, schema: json }
+type StrictCodec = {
+  mode: 'strict'
+  typeSymbol: string
+  create: () => typeof json
+}
+
+function codec(typeSymbol: string): StrictCodec {
+  return { mode: 'strict', typeSymbol, create: () => json }
 }
 
 function endpoint(method: string, parameters: ReadonlyArray<{ name: string; wire: string }>) {

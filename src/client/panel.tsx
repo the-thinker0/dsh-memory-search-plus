@@ -47,12 +47,12 @@ interface PanelProps {
   readonly t: (key: string, params?: Record<string, string | number>) => string
   /** Injected `ctx.sessions.binding(id)?.session` resolver. */
   readonly bindingSession: (sessionId: string) => SessionFaceLike | undefined
-  /** Injected `ctx.sessions.open(id)` — selects the session as current. */
-  readonly openSession: (sessionId: string) => void
+  /** Injected `ctx.uiWorkspace.openSession(target)` — selects the session (or
+   * subagent address) as current. DSH 0.2.2 moved selection out of the session
+   * controller into the workspace view owner. */
+  readonly openSession: (target: string | { parentSessionId: string; childSessionId: string }) => void
   /** Injected `ctx.sessions.subagentAddress(id)` — resolve direct-parent address for subagent sessions. */
   readonly resolveSubagent?: ((sessionId: string) => { parentSessionId: string; childSessionId: string } | undefined) | undefined
-  /** Injected `ctx.sessions.openSubagent(address)` — open catalog child through its parent address. */
-  readonly openSubagent?: ((address: { parentSessionId: string; childSessionId: string }) => void) | undefined
   /** Injected `ctx.remote.memorySearch` Remote face (static RPC path). */
   readonly remote: RemoteMemorySearch
 }
@@ -220,7 +220,7 @@ function MarkedText({ text, spans }: { text: string; spans: [number, number][] }
 // 'other'（注入上下文等）不索引，不设标签。
 const ROLE_CHIPS: readonly RoleFilter[] = ['all', 'user', 'assistant', 'tool']
 
-export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, openSubagent, remote }: PanelProps) {
+export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, remote }: PanelProps) {
   const overlay = useSyncExternalStore(subscribeOverlay, getOverlaySnapshot)
   const [query, setQuery] = useState('')
   const [state, setState] = useState<SearchState>({ kind: 'idle' })
@@ -420,7 +420,6 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, o
         bindingSession: (sessionId) => bindingSession(sessionId),
         openSession,
         resolveSubagent,
-        openSubagent,
       })
       if (outcome.ok) {
         closeOverlay()
