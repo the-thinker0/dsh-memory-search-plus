@@ -60,7 +60,7 @@ dsh plugin --profile web add ./
 
 ### 从 1.x 升级
 
-2.0.0 是面向 DeepSeek Harness 0.2.2（会话格式 v4）的适配版本。索引 schema 未变（`SCHEMA_VERSION` 3），既有 `index.db` 可直接继续使用，无需重建。
+2.0.0 是面向 DeepSeek Harness 0.2.2（会话格式 v4）的适配版本。索引 schema 未变（`SCHEMA_VERSION` 3），但行的语义变了：1.x 写入的行可能与当前的表面折叠规则不一致。因此插件会往库里写一个适配器版本标记，升级后**首次启动会自动重建一次**索引（`meta` 表中的 `adapter_version`），之后只做 reconcile。
 
 对嵌入方与分叉者而言的破坏性变更：
 
@@ -69,7 +69,8 @@ dsh plugin --profile web add ./
 - **压缩检查点的 source 为 `kind: 'compact-checkpoint'`**，与其它注入上下文一样被排除在真人消息索引之外。
 - **客户端半边不再依赖 `@deepseek-ai/dsh-client-runtime`**（上游已移除）。改为注入 `@deepseek-ai/dsh-api-remotes`、`@deepseek-ai/dsh-api-session-controller`、`@deepseek-ai/dsh-client-locale`、`@deepseek-ai/dsh-client-ui-renderer`、`@deepseek-ai/dsh-client-ui-workspace`。
 - **会话选择迁到 workspace 视图所有者**：`ctx.sessions.open()` / `openSubagent()` 已移除；跳转改调 `ctx.uiWorkspace.openSession(target)`（`SessionTarget = SessionId | SubagentAddress`）。
-- **客户端 Session 快照不再暴露 `chat.nodes`**：跳转通过 `session.loadOlder()` 翻页直到锚点行渲染出现，并按 `data-chat-node-key` / `data-chat-anchor-key` / `data-chat-call-id` 匹配（工具行对外是 `call:<callId>`，索引锚点仍为 `9:tool-call<callId>`）。
+- **客户端 Session 快照不再暴露 `chat.nodes`**：跳转改为数据驱动——用 `session.loadThrough(seq)`（dsh 自带的回合跳转加载器）翻页到事件窗口覆盖该命中，再由 `binding.eventSource` 判定事件是否仍然存在；聊天列表是虚拟化的，DOM 里没有这一行不等于「已被压缩」。定位行本身用有界滚动扫描，并按 `data-chat-node-key` / `data-chat-anchor-key` / `data-chat-call-id` 匹配（工具行对外是 `call:<callId>`，索引锚点仍为 `9:tool-call<callId>`）。
+- **`uiWorkspace` 是可选依赖**：改为 `ctx.get` 按需读取，因此没有 workspace UI 的部署仍能显示搜索面板，跳转只会提示「会话不可用」，不会阻塞整个插件。
 
 ### 更新
 

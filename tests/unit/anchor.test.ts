@@ -82,4 +82,22 @@ describe.skipIf(notLoaded(loaded))('anchorKeyFor (src/extract.ts)', () => {
       expect(fn(ev), ev.type).toBeNull();
     }
   });
+
+  describe('v4 tool/result 锚点：source.callId 与顶层 toolCallId 兜底', () => {
+    it('source.callId 优先', () => {
+      const fn = loaded.mod!.anchorKeyFor as (e: any) => string | null;
+      expect(fn({
+        type: 'tool/result', seq: 3, time: 1,
+        data: { message: { source: { kind: 'tool', callId: 'call-a' }, toolCallId: 'call-b' } },
+      })).toBe('9:tool-callcall-a');
+    });
+
+    it('仅有顶层 toolCallId 时兜底（v4 形状）', () => {
+      const fn = loaded.mod!.anchorKeyFor as (e: any) => string | null;
+      expect(fn({
+        type: 'tool/result', seq: 3, time: 1,
+        data: { message: { source: { kind: 'tool' }, toolCallId: 'call-only' } },
+      })).toBe('9:tool-callcall-only');
+    });
+  });
 });

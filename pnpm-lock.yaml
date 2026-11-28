@@ -41,6 +41,9 @@ importers:
       '@deepseek-ai/dsh-session-query':
         specifier: 0.2.2-rc.5
         version: 0.2.2-rc.5(e1d06d0a675738099df760dd0c4896bb)
+      '@deepseek-ai/dsh-subagent':
+        specifier: 0.2.2-rc.5
+        version: 0.2.2-rc.5(6e9619d0875c3cd672a0fb8b3b966304)
       '@deepseek-ai/dsh-typert-protocol':
         specifier: 0.2.2-rc.5
         version: 0.2.2-rc.5(@deepseek-ai/cordis@4.1.0)

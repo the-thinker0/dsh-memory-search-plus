@@ -221,21 +221,16 @@
         "step": 3,
         "message": {
           "id": "x-r1",
-          "role": "user",
+          "role": "tool",
+          "toolCallId": "x-call-2",
           "source": {
             "kind": "tool",
             "callId": "x-call-2"
           },
           "content": [
             {
-              "type": "tool-result",
-              "toolCallId": "x-call-2",
-              "content": [
-                {
-                  "type": "text",
-                  "text": "ok 完成"
-                }
-              ]
+              "type": "text",
+              "text": "ok 完成"
             }
           ]
         }
@@ -256,21 +251,16 @@
         "step": 3,
         "message": {
           "id": "x-r2",
-          "role": "user",
+          "role": "tool",
+          "toolCallId": "x-call-3",
           "source": {
             "kind": "tool",
             "callId": "x-call-3"
           },
           "content": [
             {
-              "type": "tool-result",
-              "toolCallId": "x-call-3",
-              "content": [
-                {
-                  "type": "text",
-                  "text": "失败"
-                }
-              ]
+              "type": "text",
+              "text": "失败"
             }
           ]
         },
@@ -295,31 +285,27 @@
         "step": 3,
         "message": {
           "id": "x-r3",
-          "role": "user",
+          "role": "tool",
+          "toolCallId": "x-call-4",
           "source": {
             "kind": "tool",
             "callId": "x-call-4"
           },
           "content": [
             {
-              "type": "tool-result",
-              "toolCallId": "x-call-4",
-              "content": [
-                {
-                  "type": "text",
-                  "text": "A"
-                },
-                {
-                  "type": "tool-result",
-                  "toolCallId": "x-call-4",
-                  "content": [
-                    {
-                      "type": "text",
-                      "text": "B"
-                    }
-                  ]
-                }
-              ]
+              "type": "text",
+              "text": "A"
+            },
+            {
+              "type": "file",
+              "attachment": {
+                "id": "att-1",
+                "name": "log.txt"
+              }
+            },
+            {
+              "type": "text",
+              "text": "B"
             }
           ]
         }
@@ -534,5 +520,41 @@
     },
     "expectedText": "",
     "expectedAnchorKey": null
+  },
+  {
+    "name": "tool-result-legacy-nested",
+    "note": "legacy pre-v4 块形状（防御兼容）：嵌套 tool-result 块递归取文本",
+    "event": {
+      "type": "tool/result",
+      "seq": 0,
+      "time": 1,
+      "surfaceOp": "append",
+      "data": {
+        "turn": 2,
+        "step": 3,
+        "message": {
+          "id": "x-r4",
+          "role": "user",
+          "source": {
+            "kind": "tool",
+            "callId": "x-call-5"
+          },
+          "content": [
+            {
+              "type": "tool-result",
+              "toolCallId": "x-call-5",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "legacy"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "expectedText": "legacy",
+    "expectedAnchorKey": "9:tool-callx-call-5"
   }
 ]

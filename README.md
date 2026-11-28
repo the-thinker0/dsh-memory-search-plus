@@ -60,7 +60,7 @@ Open the actual URL printed after `dsh web:` in the startup output (default `htt
 
 ### Upgrading from 1.x
 
-Version 2.0.0 is the DeepSeek Harness 0.2.2 adaptation (session format v4). The index schema is unchanged (`SCHEMA_VERSION` 3), so an existing `index.db` keeps working; 1.x-built indexes do not need a rebuild.
+Version 2.0.0 is the DeepSeek Harness 0.2.2 adaptation (session format v4). The index schema is unchanged (`SCHEMA_VERSION` 3), but the row semantics changed: rows written by 1.x may disagree with the current surface fold rules. The plugin therefore stamps an adapter version into the database and, on the first start after an upgrade, rebuilds the index **once** (`adapter_version` in the `meta` table). Expect that single rebuild after upgrading; later starts only reconcile.
 
 Breaking changes that matter for embedders and forks:
 
@@ -69,7 +69,8 @@ Breaking changes that matter for embedders and forks:
 - **Compaction checkpoints carry `source.kind = 'compact-checkpoint'`**, so they are excluded from the human-message index like any other injected context.
 - **Client half no longer depends on `@deepseek-ai/dsh-client-runtime`** (removed upstream). It injects `@deepseek-ai/dsh-api-remotes`, `@deepseek-ai/dsh-api-session-controller`, `@deepseek-ai/dsh-client-locale`, `@deepseek-ai/dsh-client-ui-renderer` and `@deepseek-ai/dsh-client-ui-workspace` instead.
 - **Session selection moved to the workspace view owner.** `ctx.sessions.open()` / `openSubagent()` are gone; jumps call `ctx.uiWorkspace.openSession(target)` with `SessionTarget = SessionId | SubagentAddress`.
-- **Client Session snapshots no longer expose `chat.nodes`.** Jump targeting pages `session.loadOlder()` until the anchored row is rendered, and matches rows by `data-chat-node-key` / `data-chat-anchor-key` / `data-chat-call-id` (tool rows advertise `call:<callId>` while the indexed anchor key stays `9:tool-call<callId>`).
+- **Client Session snapshots no longer expose `chat.nodes`.** Jump targeting is data-driven: `session.loadThrough(seq)` (dsh's own turn-jump loader) pages until the event window covers the hit, and `binding.eventSource` decides whether the event still exists — the chat list is virtualized, so a missing DOM row never means "compacted". Rows are then revealed with a bounded scroll scan and matched by `data-chat-node-key` / `data-chat-anchor-key` / `data-chat-call-id` (tool rows advertise `call:<callId>` while the indexed anchor key stays `9:tool-call<callId>`).
+- **`uiWorkspace` is optional.** It is read via `ctx.get` instead of injected, so a deployment without the workspace UI still gets the search panel; jumps report "session unavailable" instead of blocking the plugin.
 
 ### Updates
 

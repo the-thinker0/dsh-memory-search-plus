@@ -211,3 +211,32 @@ describe.skipIf(notLoaded(loaded))('indexer (src/indexer.ts)', () => {
     expect(idx.status().indexedSessions).toBe(2);
   });
 });
+describe.skipIf(notLoaded(loaded))('adapter meta (src/indexer.ts)', () => {
+  it('setMeta/getMeta 往返且跨重开持久化', () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'msp-meta-')), 'meta.db');
+    const create = loaded.mod!.createSearchIndex as (o: any) => any;
+    const first = create({ dbPath, warn: () => {} });
+    expect(first.getMeta('adapter_version')).toBeUndefined();
+    first.setMeta('adapter_version', '2');
+    expect(first.getMeta('adapter_version')).toBe('2');
+    first.close();
+
+    const second = create({ dbPath, warn: () => {} });
+    try {
+      expect(second.getMeta('adapter_version')).toBe('2');
+    } finally {
+      second.close();
+    }
+  });
+
+  it('内存降级实现同样支持 meta（进程内）', () => {
+    const create = loaded.mod!.createSearchIndex as (o: any) => any;
+    const memory = create({ sqliteModule: null, warn: () => {} });
+    try {
+      memory.setMeta('adapter_version', '2');
+      expect(memory.getMeta('adapter_version')).toBe('2');
+    } finally {
+      memory.close();
+    }
+  });
+});

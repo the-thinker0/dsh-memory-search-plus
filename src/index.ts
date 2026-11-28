@@ -44,6 +44,8 @@ import { boundIndexText } from './index-text.ts'
 import { anchorKeyFor, buildIndexRecordsFromEvents, extractSessionEventText, isHumanUserMessage } from './extract.ts'
 import { parseSearchRole } from './search.ts'
 import {
+  ADAPTER_VERSION,
+  ADAPTER_VERSION_KEY,
   DEFAULT_REINDEX_CONCURRENCY,
   DEFAULT_SEARCH_LIMIT,
   MAX_REINDEX_CONCURRENCY,
@@ -457,18 +459,53 @@ class MemorySearchRemoteService extends TypertRemoteService {
   }
 
   // -------------------------------------------------------------------------
-  // H2 启动模型：空库 → 全量重建；非空库 → 只 reconcile（断点续建/不重复已建）
+  // H2 启动模型：空库 → 全量重建；适配器版本变化 → 一次性全量重建；
+  // 非空库 → 只 reconcile（断点续建/不重复已建）
   // -------------------------------------------------------------------------
+  /**
+   * Record the rows' semantics version after a successful full rebuild. Rows
+   * written by an older adapter may disagree with the current fold rules (e.g.
+   * the pre-v4 `sourceEventSeqs` reading), so only a rebuild may claim them.
+   */
+  private recordAdapterVersion(): void {
+    try {
+      this.index.setMeta(ADAPTER_VERSION_KEY, ADAPTER_VERSION)
+    } catch (error) {
+      console.warn(
+        `[memory-search] 适配器版本标记写入失败（下次启动会再重建一次）: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  private adapterVersionCurrent(): boolean {
+    try {
+      return this.index.getMeta(ADAPTER_VERSION_KEY) === ADAPTER_VERSION
+    } catch {
+      return false
+    }
+  }
+
   private async startup(): Promise<void> {
     if (this.starting || this.closed) return
     this.starting = true
     try {
       const status = this.index.status()
-      if (status.indexedDocs === 0 && status.indexedSessions === 0) {
+      const empty = status.indexedDocs === 0 && status.indexedSessions === 0
+      if (empty) {
         const ok = await this.rebuildAll()
         this.started = ok
+        if (ok) this.recordAdapterVersion()
         if (!ok) {
           console.warn('[memory-search] 首次全量重建未完成（listSessions 失败或服务未就绪，等待探针重试）')
+        }
+      } else if (!this.adapterVersionCurrent()) {
+        // One whole-corpus rebuild on the first start after an adapter upgrade.
+        console.log('[memory-search] 索引由旧适配器写入，重建一次以对齐当前表面折叠规则')
+        const ok = await this.rebuildAll()
+        this.started = ok
+        if (ok) this.recordAdapterVersion()
+        if (!ok) {
+          console.warn('[memory-search] 升级重建未完成（等待后续探针重试）')
         }
       } else {
         const ok = await this.reconcile()

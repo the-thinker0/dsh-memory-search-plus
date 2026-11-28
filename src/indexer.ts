@@ -1167,6 +1167,17 @@ function createSqliteIndex(
         searchCache.clear()
       }
     },
+    getMeta(key: string): string | undefined {
+      try {
+        const row = readMeta.get(key)
+        return row === undefined ? undefined : String(row.value ?? '')
+      } catch {
+        return undefined
+      }
+    },
+    setMeta(key: string, value: string): void {
+      writeMeta.run(key, value)
+    },
   }
 }
 
@@ -1175,6 +1186,8 @@ function createSqliteIndex(
 // ---------------------------------------------------------------------------
 function createMemoryIndex(warn: (msg: string) => void, maxIndexBytes: number | null): SearchIndex {
   const docs = new Map<string, Map<number, IndexRecord>>()
+  /** Process-local adapter meta (the fallback persists nothing). */
+  const meta = new Map<string, string>()
   const state = new Map<string, SessionStateRow>()
   /** Mirrors the SQLite stored_bytes accounting (text + tokens + row overhead)
    * so the degraded path honors the same logical budget as the file index.
@@ -1439,6 +1452,12 @@ function createMemoryIndex(warn: (msg: string) => void, maxIndexBytes: number | 
     },
     endBatch(): void {
       /* in-memory fallback has no query cache */
+    },
+    getMeta(key: string): string | undefined {
+      return meta.get(key)
+    },
+    setMeta(key: string, value: string): void {
+      meta.set(key, value)
     },
   }
 }

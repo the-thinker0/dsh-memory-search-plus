@@ -24,7 +24,9 @@ v2.0.0 起插件只面向 DSH 0.2.2-rc.5+。索引 schema（v3）不变，变化
 | 标题观察 | `value.title.title` | 不变（`SessionTitleObservation.value.title: SessionTitleSnapshot`） |
 | 客户端远程 | `@deepseek-ai/dsh-client-runtime` + gateway `$mount` | 无 client-runtime；仍由插件自述 `TypertRemoteContribution` 并 `ctx.remote.$mount`（codec: `create: () => parser`） |
 | 客户端服务 | `inject: ['slots','sessions','locale','remote']` | 另注入 `uiWorkspace`；会话选择改用 `uiWorkspace.openSession(target)` |
-| 跳转定位 | `snapshot.chat.nodes` 映射判定锚点存在 | 无 `chat.nodes`；以 `loadOlder()` 翻页 + 渲染 DOM 判定（`data-chat-node-key`/`data-chat-anchor-key`/`data-chat-call-id`） |
+| 跳转定位 | `snapshot.chat.nodes` 映射判定锚点存在 | 无 `chat.nodes`；`loadThrough(seq)` 翻页到事件窗口覆盖，`binding.eventSource` 判定事件是否仍存在；行揭示用有界滚动扫描（列表虚拟化，DOM 缺席≠消息不存在）+ `data-chat-node-key`/`data-chat-anchor-key`/`data-chat-call-id` 匹配 |
+| 升级一致性 | —（schema v3 首次迁移） | `meta.adapter_version` 标记；升级后首次启动全量重建一次，消除旧表面折叠规则写入的行 |
+| 可选服务 | `uiWorkspace` 强制注入 | `ctx.get('uiWorkspace')` 可选；缺失时只搜索不跳转，不阻塞客户端插件 |
 
 ## 2. 数据流
 

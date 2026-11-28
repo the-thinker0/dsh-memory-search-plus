@@ -24,7 +24,14 @@ import {
   type RemoteMemorySearch,
   type SearchHit,
 } from './rpc.tsx'
-import { clearTargetFlash, jumpToAnchor, restoreTextMarks, type SessionFaceLike } from './jump.tsx'
+import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
+import {
+  clearTargetFlash,
+  jumpToAnchor,
+  restoreTextMarks,
+  type SessionBindingLike,
+  type SessionTargetLike,
+} from './jump.tsx'
 import {
   clearToast,
   closeOverlay,
@@ -45,14 +52,16 @@ type SearchState =
 interface PanelProps {
   /** Bound locale translator for namespace `memorySearch`. */
   readonly t: (key: string, params?: Record<string, string | number>) => string
-  /** Injected `ctx.sessions.binding(id)?.session` resolver. */
-  readonly bindingSession: (sessionId: string) => SessionFaceLike | undefined
+  /** Injected `ctx.sessions.binding(id)` — the live face plus its event
+   * window (the data-level coverage oracle for jump targeting). */
+  readonly bindingSession: (sessionId: string) => SessionBindingLike | undefined
   /** Injected `ctx.uiWorkspace.openSession(target)` — selects the session (or
-   * subagent address) as current. DSH 0.2.2 moved selection out of the session
-   * controller into the workspace view owner. */
-  readonly openSession: (target: string | { parentSessionId: string; childSessionId: string }) => void
+   * subagent address) as current. Absent when the deployment switches the
+   * workspace UI off; hits then report "session unavailable" instead of
+   * blocking the whole client plugin. */
+  readonly openSession?: ((target: SessionTargetLike) => void) | undefined
   /** Injected `ctx.sessions.subagentAddress(id)` — resolve direct-parent address for subagent sessions. */
-  readonly resolveSubagent?: ((sessionId: string) => { parentSessionId: string; childSessionId: string } | undefined) | undefined
+  readonly resolveSubagent?: ((sessionId: string) => SubagentAddress | undefined) | undefined
   /** Injected `ctx.remote.memorySearch` Remote face (static RPC path). */
   readonly remote: RemoteMemorySearch
 }
@@ -416,7 +425,7 @@ export function SearchPanel({ t, bindingSession, openSession, resolveSubagent, r
     try {
       // Binding may be undefined before the session is current; jumpToAnchor
       // opens the session first, then waits for the binding to appear.
-      const outcome = await jumpToAnchor(hit.sessionId, hit.anchorKey, queryTrimmed, {
+      const outcome = await jumpToAnchor(hit.sessionId, hit.seq, hit.anchorKey, queryTrimmed, {
         bindingSession: (sessionId) => bindingSession(sessionId),
         openSession,
         resolveSubagent,

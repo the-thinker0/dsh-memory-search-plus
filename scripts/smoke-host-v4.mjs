@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Host-half smoke test for the DSH 0.2.2 adaptation (format v4).
+ * Host-half smoke test for the DSH 0.2.2 adaptation (session format v4).
  *
  * Boots a real Cordis Context with fabricated `sessionQuery` /
  * `sessionPersistence` services shaped like DSH 0.2.2:
@@ -10,14 +10,17 @@
  *  - readTitleSnapshots(ids) → { sessionId, status: 'fulfilled', value: { title } }
  *  - open(id, 'read') → handle { read(fromSeq), close() }
  *
- * Then mounts the built plugin (lib/index.js) and asserts the observable
- * contract: status is ready, the v4 log is indexed, search finds both user and
- * assistant text, the title upgrade applies, and a surface `replace` triggers a
- * whole-session rebuild that drops the shadowed rows.
+ * Phases:
+ *  1. mount the built plugin (lib/index.js): index, search, titles, surface
+ *     replace rebuild, adapter marker, no leaked read handles;
+ *  2. simulate an index written by an OLDER adapter (meta adapter_version=1)
+ *     and mount a second instance against the same database: it must rebuild
+ *     once and re-stamp the marker.
  *
  * Run: node scripts/smoke-host-v4.mjs [--impl lib/index.js]
  */
 import { Context } from '@deepseek-ai/cordis'
+import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -80,19 +83,9 @@ function v4Events() {
   ]
 }
 
-async function main() {
-  const tempRoot = mkdtempSync(join(tmpdir(), 'msp-smoke-'))
-  process.env.DSH_HOME = tempRoot
-  process.env.DSH_MEMORY_SEARCH_DB = join(tempRoot, 'index.db')
-
-  const SESSIONS = [
-    { id: 'sess-smoke-1', title: '分词优化讨论' },
-    { id: 'sess-smoke-2', title: '索引构建记录' },
-  ]
-  const logs = new Map(SESSIONS.map((s) => [s.id, { ...s, events: v4Events() }]))
+function fabricateServices(logs) {
   let openHandles = 0
   let openedForRead = 0
-
   const sessionQuery = {
     async listSessions() {
       return [...logs.values()].map((s) => ({
@@ -122,7 +115,6 @@ async function main() {
       }))
     },
   }
-
   const sessionPersistence = {
     /** DSH 0.2.2 handle-based read API. */
     async open(sessionId) {
@@ -137,36 +129,77 @@ async function main() {
       }
     },
   }
+  return {
+    sessionQuery,
+    sessionPersistence,
+    stats: () => ({ openHandles, openedForRead }),
+  }
+}
 
+/** Mount the plugin as a real Cordis fiber and wait for its background startup. */
+async function mountPlugin(services, waitMs) {
   const ctx = new Context()
-  ctx.provide('sessionQuery', sessionQuery)
-  ctx.provide('sessionPersistence', sessionPersistence)
-
+  ctx.provide('sessionQuery', services.sessionQuery)
+  ctx.provide('sessionPersistence', services.sessionPersistence)
   const hostHalf = await import(pathToFileURL(join(process.cwd(), implArg)).href)
-  // Mount as a fiber so ctx.effect() has a plugin scope to attach to.
-  ctx.plugin({ name: 'memory-search', apply: (c, cfg) => hostHalf.apply(c, cfg ?? {}) })
-
-  // Startup runs in the background (probe/rebuild); give it a moment.
-  await new Promise((resolve) => setTimeout(resolve, 2_500))
-
+  const fiber = ctx.plugin({ name: 'memory-search', apply: (c, cfg) => hostHalf.apply(c, cfg ?? {}) })
+  await fiber
+  await new Promise((resolve) => setTimeout(resolve, waitMs))
   const svc = ctx.get('memorySearch')
-  check('host service registered as ctx.memorySearch', svc !== undefined && typeof svc?.search === 'function')
   if (svc === undefined) throw new Error('service not registered')
+  return { ctx, fiber, svc }
+}
 
-  const status = await svc.status()
+function readMetaValue(dbPath, key) {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key)
+    return row === undefined ? undefined : String(row.value)
+  } finally {
+    db.close()
+  }
+}
+
+function writeMetaValue(dbPath, key, value) {
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value)
+  } finally {
+    db.close()
+  }
+}
+
+async function main() {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'msp-smoke-'))
+  const dbPath = join(tempRoot, 'index.db')
+  process.env.DSH_HOME = tempRoot
+  process.env.DSH_MEMORY_SEARCH_DB = dbPath
+
+  const SESSIONS = [
+    { id: 'sess-smoke-1', title: '分词优化讨论' },
+    { id: 'sess-smoke-2', title: '索引构建记录' },
+  ]
+  const logs = new Map(SESSIONS.map((s) => [s.id, { ...s, events: v4Events() }]))
+  const services = fabricateServices(logs)
+
+  // ── phase 1: fresh index ────────────────────────────────────────────────
+  let mounted = await mountPlugin(services, 2_500)
+
+  const status = await mounted.svc.status()
   check('status ok + ready', status?.ok === true && status?.ready === true, JSON.stringify(status))
   eq('indexed sessions', status.indexedSessions, SESSIONS.length)
   check('indexed docs > 0', typeof status.indexedDocs === 'number' && status.indexedDocs > 0, String(status.indexedDocs))
-  check('handle opened and closed (no leak)', openHandles === 0, 'openHandles=' + openHandles)
-  check('persistence read via handles happened', openedForRead > 0)
+  check('read handles balanced (no leak)', services.stats().openHandles === 0, 'open=' + services.stats().openHandles)
+  check('persistence read via handles happened', services.stats().openedForRead > 0)
+  eq('adapter marker written', readMetaValue(dbPath, 'adapter_version'), '2')
 
-  const userHit = await svc.search({ query: '分词', limit: 10 })
+  const userHit = await mounted.svc.search({ query: '分词', limit: 10 })
   check('search ok', userHit?.ok === true, JSON.stringify(userHit?.error ?? null))
-  check('search finds user message', (userHit.hits ?? []).some((h) => h.type === 'user/message'), JSON.stringify((userHit.hits ?? []).map((h) => h.type)))
+  check('search finds user message', (userHit.hits ?? []).some((h) => h.type === 'user/message'))
   check('search finds assistant message', (userHit.hits ?? []).some((h) => h.type === 'assistant/message'))
   check('session title upgraded', (userHit.hits ?? []).some((h) => h.sessionTitle === '分词优化讨论'))
 
-  const toolHit = await svc.search({ query: 'tokenizer', limit: 10 })
+  const toolHit = await mounted.svc.search({ query: 'tokenizer', limit: 10 })
   check('tool/call indexed', (toolHit.hits ?? []).some((h) => h.type === 'tool/call'))
   check('tool/result indexed', (toolHit.hits ?? []).some((h) => h.type === 'tool/result'))
 
@@ -195,23 +228,32 @@ async function main() {
       },
     },
   ]
-  await svc.reindex()
+  await mounted.svc.reindex()
   await new Promise((resolve) => setTimeout(resolve, 2_500))
 
-  const after = await svc.search({ query: '召回率', limit: 10 })
+  const after = await mounted.svc.search({ query: '召回率', limit: 10 })
   check('post-compaction search ok', after?.ok === true)
   check('replacement reply present', (after.hits ?? []).some((h) => h.seq === 6))
   check('shadowed tool/result dropped', (after.hits ?? []).every((h) => h.seq !== 4))
   check('compaction checkpoint not indexed as human text',
     (after.hits ?? []).every((h) => String(h.text).includes('压缩摘要') === false))
 
-  const finalStatus = await svc.status()
+  const finalStatus = await mounted.svc.status()
   check('reindex kept session count', finalStatus.indexedSessions === SESSIONS.length, String(finalStatus.indexedSessions))
 
-  // Dispose the fiber (the plugin closes its index through ctx.effect cleanup),
-  // then let SQLite release OS locks before removing the temp dir. Windows can
-  // hold the WAL/shm handles for a few milliseconds after close.
-  if (typeof ctx.dispose === 'function') await ctx.dispose()
+  // ── phase 2: index written by an older adapter must be rebuilt ───────────
+  writeMetaValue(dbPath, 'adapter_version', '1')
+  await mounted.fiber.dispose()
+  check('dispose closed every read handle', services.stats().openHandles === 0, 'open=' + services.stats().openHandles)
+
+  mounted = await mountPlugin(services, 2_500)
+  const upgraded = await mounted.svc.status()
+  eq('upgrade rebuild kept documents', upgraded.indexedDocs, finalStatus.indexedDocs)
+  eq('upgrade re-stamped adapter marker', readMetaValue(dbPath, 'adapter_version'), '2')
+  const upgradedHit = await mounted.svc.search({ query: '召回率', limit: 10 })
+  check('upgrade rebuild kept the replacement reply', (upgradedHit.hits ?? []).some((h) => h.seq === 6))
+
+  await mounted.fiber.dispose()
   await new Promise((resolve) => setTimeout(resolve, 150))
   try {
     rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })

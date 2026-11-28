@@ -17,9 +17,14 @@
  * `window.__ModuleLoader__.load({ id, factory })`.
  */
 
+import type { SessionBinding, SessionTarget } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
+import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { ensureStyles } from './styles.ts'
 import { SearchPill } from './client/pill.tsx'
 import { SearchPanel } from './client/panel.tsx'
+import type { SessionTargetLike } from './client/jump.tsx'
 import { MEMORY_SEARCH_REMOTE } from './client/remote.ts'
 import type { RemoteMemorySearch } from './client/rpc.tsx'
 import { SearchSettings } from './client/settings.tsx'
@@ -156,8 +161,34 @@ const en = {
  * no longer exposes open()/openSubagent(). Selection is owned by the
  * workspace view service (`ctx.uiWorkspace.openSession(target)`, where
  * SessionTarget = SessionId | SubagentAddress).
+ *
+ * `uiWorkspace` is therefore read through `ctx.get` instead of `inject`: it is
+ * optional, and a deployment without the workspace UI must still get the
+ * search panel (jumps degrade to a "session unavailable" toast).
  */
-export const inject = ['slots', 'sessions', 'locale', 'remote', 'uiWorkspace']
+export const inject = ['slots', 'sessions', 'locale', 'remote']
+
+/** The subset of the Client root context this plugin touches. */
+interface ClientContextLike {
+  remote: { $mount(contribution: unknown): Promise<unknown> }
+  get?(name: string): unknown
+  effect(fn: () => unknown, name?: string): void
+  slots: {
+    inject(name: string, callback: () => unknown): void
+    register(descriptor: Record<string, unknown>, component: unknown): unknown
+  }
+  locale: {
+    register(namespace: string, dictionaries: { zh: Record<string, string>; en: Record<string, string> }): () => void
+    bind(namespace: string): (key: string, params?: Record<string, string | number>) => string
+  }
+  sessions: {
+    binding(id: SessionId): SessionBinding | undefined
+    subagentAddress(id: SessionId): SubagentAddress | undefined
+  }
+}
+
+/** Search hits carry plain ids; the Client API brands them as SessionId. */
+const asSessionId = (id: string): SessionId => id as SessionId
 
 function mountedMemorySearch(ctx: { get?: (name: string) => unknown }): RemoteMemorySearch {
   const face = ctx.get?.('remote.memorySearch') as RemoteMemorySearch | undefined
@@ -173,7 +204,7 @@ function mountedMemorySearch(ctx: { get?: (name: string) => unknown }): RemoteMe
   return face
 }
 
-export async function apply(ctx: any): Promise<void> {
+export async function apply(ctx: ClientContextLike): Promise<void> {
   await ctx.remote.$mount(MEMORY_SEARCH_REMOTE)
   const memorySearch = mountedMemorySearch(ctx)
   ctx.effect(() => ensureStyles(), 'memory-search: styles')
@@ -192,8 +223,8 @@ export async function apply(ctx: any): Promise<void> {
         closeOverlay()
       }
     }
-      window.addEventListener('keydown', onKeyDown, true)
-      return () => window.removeEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
   }, 'memory-search: shortcuts')
 
   // Sidebar entrance pill (footer action; relocates under the workspace list).
@@ -210,15 +241,20 @@ export async function apply(ctx: any): Promise<void> {
     id: 'memory-search-overlay',
     order: 100,
     locale: NS,
-    inject: () => ({
+    inject: () => {
       // Selection: one workspace verb covers plain sessions and subagent
-      // addresses (`SessionTarget = SessionId | SubagentAddress`).
-      openSession: (target: string | { parentSessionId: string; childSessionId: string }) =>
-        ctx.uiWorkspace.openSession(target as never),
-      bindingSession: (sessionId: string) => ctx.sessions.binding(sessionId)?.session,
-      resolveSubagent: (sessionId: string) => ctx.sessions.subagentAddress(sessionId),
-      remote: memorySearch,
-    }),
+      // addresses (`SessionTarget = SessionId | SubagentAddress`). Resolved
+      // lazily so a deployment without the workspace UI still gets the panel.
+      const workspace = ctx.get?.('uiWorkspace') as UiWorkspace | undefined
+      return {
+        openSession: workspace === undefined
+          ? undefined
+          : (target: SessionTargetLike) => workspace.openSession(target as SessionTarget),
+        bindingSession: (sessionId: string) => ctx.sessions.binding(asSessionId(sessionId)),
+        resolveSubagent: (sessionId: string) => ctx.sessions.subagentAddress(asSessionId(sessionId)),
+        remote: memorySearch,
+      }
+    },
   }, SearchPanel))
 
   // Settings page: index status, path, and rebuild.

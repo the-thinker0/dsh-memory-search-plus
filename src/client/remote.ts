@@ -1,15 +1,15 @@
 /**
  * Client-side Typert Remote contribution for this plugin.
  *
- * DSH 0.2.2: generated packages export \`./remote\` artifacts and the Client
+ * DSH 0.2.2: generated packages export `./remote` artifacts and the Client
  * assembly $mounts them. Third-party plugins are not in that assembly, so this
  * client must $mount its own contribution — otherwise the namespace
- * (\`remote.memorySearch\`) is never installed.
+ * (`remote.memorySearch`) is never installed.
  *
- * Codec shape in 0.2.2: \`{ mode: 'strict', typeSymbol, create: () => parser }\`
- * (\`create\` materializes the parser; Host already returns plain JSON envelopes,
+ * Codec shape in 0.2.2: `{ mode: 'strict', typeSymbol, create: () => parser }`
+ * (`create` materializes the parser; Host already returns plain JSON envelopes,
  * so the parser is a passthrough). Descriptor shape matches
- * \`InvocationDescriptor\`: id/service/namespace/method/invocation/parameters/result.
+ * `InvocationDescriptor`: id/service/namespace/method/invocation/parameters/result.
  */
 
 const json = {

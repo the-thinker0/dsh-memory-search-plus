@@ -146,6 +146,10 @@ export interface SearchIndex {
    * cache invalidation is deferred until the outer batch finishes. */
   beginBatch(): void
   endBatch(): void
+  /** Persisted adapter meta (survives restarts); the memory fallback keeps a
+   * process-local map because it never persists anything. */
+  getMeta(key: string): string | undefined
+  setMeta(key: string, value: string): void
 }
 
 /** DSH 0.2.2 format-v4 surface operation carried by message events. */
@@ -267,3 +271,12 @@ export const MAX_SEARCH_LIMIT = 200
  * the conversation source of truth. Set DSH_MEMORY_SEARCH_MAX_INDEX_MB=0 to
  * opt into an unlimited index. */
 export const DEFAULT_MAX_INDEX_BYTES = 1_073_741_824
+
+/**
+ * Semantics version of the rows this plugin writes. Bumping it forces one
+ * whole-corpus rebuild on the next start, which is how an index produced by an
+ * older adapter (e.g. v1 on DSH 0.1.x, or a pre-v4 surface fold) is corrected
+ * instead of silently kept.
+ */
+export const ADAPTER_VERSION = '2'
+export const ADAPTER_VERSION_KEY = 'adapter_version'

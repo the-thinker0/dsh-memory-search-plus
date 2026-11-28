@@ -40,12 +40,12 @@ tests/
     db-path.test.ts    # 索引路径解析/迁移/备份
     client.test.ts     # 客户端纯函数（normalize/group/snippet/role）
     rpc-titles.test.ts # RPC 标题升级与父标题
-    jump.test.ts       # 跳转 hydration + DOM 锚点翻页（DOM stub）
+    jump.test.ts       # 跳转：hydration + ensureCovered 数据判定（覆盖/压缩/错误/未知）+ revealAnchor 虚拟化滚动揭示（DOM stub）
   helpers/load-module.ts
   README.md
 ```
 
-宿主半步还有一条可复现的集成冒烟（不依赖真实 DSH）：`node scripts/smoke-host-v4.mjs` 用真实 Cordis 上下文 + 模拟 DSH 0.2.2 的 `sessionQuery`/`sessionPersistence`（句柄读）挂载 `lib/index.js`，验证建索引、搜索、标题升级与表面替换重建。
+宿主半步还有一条可复现的集成冒烟（不依赖真实 DSH）：`pnpm run smoke`（= `node scripts/smoke-host-v4.mjs`）用真实 Cordis 上下文 + 模拟 DSH 0.2.2 的 `sessionQuery`/`sessionPersistence`（句柄读）挂载 `lib/index.js`，分两阶段验证：① 建索引、搜索、标题升级、表面替换重建、适配器标记、句柄无泄漏；② 把 `adapter_version` 改成旧值后重启挂载，必须自动全量重建一次并重新打标。它已接入 `pnpm run check`。
 
 ## 夹具来源（ground truth 验证）
 

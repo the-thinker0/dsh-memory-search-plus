@@ -162,7 +162,8 @@ export function foldRawEventSurfaces(events: readonly SessionEvent[]): Map<numbe
   const replaced = new Set<number>()
   for (const event of events) {
     if (event === null || typeof event !== 'object') continue
-    if (isSurfaceReplacement(event)) {
+    const replacement = isSurfaceReplacement(event)
+    if (replacement) {
       const rec = event.surfaceOp as { startSeq?: unknown; endSeq?: unknown }
       if (Number.isSafeInteger(rec.startSeq) && Number.isSafeInteger(rec.endSeq)) {
         const lo = Math.min(rec.startSeq as number, rec.endSeq as number)
@@ -172,6 +173,12 @@ export function foldRawEventSurfaces(events: readonly SessionEvent[]): Map<numbe
         if (lo >= 0 && hi <= maxSeq) ranges.push([lo, hi])
       }
     }
+    // DSH format v4: ANY event may cite earlier sources through
+    // `sourceEventSeqs` (a citation, not a shadowing). Only a surface
+    // `replace` promises its list covers every shadowed node, so only there
+    // may citations be read as replaced seqs — otherwise an append that
+    // quotes an older message would silently drop it from the index.
+    if (!replacement) continue
     const seqs = event.sourceEventSeqs
     if (Array.isArray(seqs)) {
       for (const seq of seqs) {
